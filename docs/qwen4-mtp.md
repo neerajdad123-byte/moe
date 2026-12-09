@@ -190,6 +190,15 @@ is ~78-88 tok/s. 100 needs fewer bytes per token (int4 dense measured 60% accept
 tokens per round, i.e. a drafter that accepts 5-6 of 7 on this quantized target; the public DFlash2 accepts ~2.3-3.3
 of 7 here because it was trained on the bf16 model's taps.
 
+### DFlash block breakdown (DF2_TIME) and why it is not the path here
+
+Measured stages of one block forward (top-4 build, 4 drafts, T=5): context update 0.01-0.33 ms, the five block
+layers 1.06-2.35 ms each (~5.4 ms total for 245 MB, ~46 GB/s), the 7-row lm_head 4.6 ms (the int6 lm_head at 89 GB/s
+for 7 rows), top-k 0.6 ms, selector 0.1 ms. Even replacing the lm_head with the engine's 32k draft head (~4 ms
+saved) would not win: with 4 drafts the target's verify rows cost 50.2 ms (vs 35.8 for the MTP chain 4 at the same
+T=5) because the weaker drafts route more distinct experts, so the round lands at ~46 tok/s; at T=3 the block is
+12.7 ms against the MTP layer's 3.3. The drafter's cost is not its block - it is the verify rows its drafts force.
+
 ## Top-2/top-3 and where the round's 40 ms goes (2026-12-09)
 
 Top-2 (very lossy, `MOEX_TOPK=2`): chain 2 - 55.0 tok/s, layers 30.2 ms, 2.02 tokens/round (acceptance fell to 64%),

@@ -449,8 +449,12 @@ struct Df2 {
     // one round: the new context rows then the 8-row block anchored at position s (the anchor token's position)
     bool round(const float* taps, int n_new, int pos0, int anchor, int s, std::vector<int>& out) {
         if (!ok) return false;
+        static const bool tm = getenv("DF2_TIME") != nullptr;
+        cudaEvent_t ev[10] = {};
+        if (tm) { for (int i = 0; i < 10; i++) cudaEventCreate(&ev[i]); cudaEventRecord(ev[0], cs); }
         if (n_new > 0) context(taps, n_new, pos0);
         rounds++;
+        if (tm) cudaEventRecord(ev[1], cs);
         for (int r = 0; r < DF_ROWS; r++) {
             const int id = r ? 248077 : anchor;
             const half* e = embed + (size_t)id * DF_N;
@@ -479,13 +483,26 @@ struct Df2 {
             float* dst = l + 1 < DF_L ? xn : fn;
             df2_rms_k<<<DF_ROWS, 256, 0, cs>>>(h, l + 1 < DF_L ? attn_norm[l + 1] : out_norm, dst, DF_N, 1e-6f); DF2CHK();
             xcur = dst;
+            if (tm) cudaEventRecord(ev[2 + l], cs);
         }
         gemm(lm, fn + DF_N, lg, DF_DRAFTS, DF_N, V, cs); DF2CHK();
-        gemm(selh, fn + DF_N, hp, DF_DRAFTS, DF_N, DF_RANK, cs); DF2CHK();
+        gemm(selh, fn + DF_N, hp, DF_DRAFTS, DF_N, DF_RANK, cs);
+        if (tm) cudaEventRecord(ev[7], cs);
         df2_topk16_k<<<DF_DRAFTS, 256, 0, cs>>>(lg, V, tval, ttok); DF2CHK();
+        if (tm) cudaEventRecord(ev[8], cs);
         df2_select_k<<<1, 256, 0, cs>>>(hp, tval, ttok, pred, succ, DF_RANK, DF_DRAFTS, anchor, dtok, dprob, df_plain); DF2CHK();
+        if (tm) cudaEventRecord(ev[9], cs);
         CK(cudaMemcpyAsync(hout, dtok, DF_DRAFTS * 4, cudaMemcpyDeviceToHost, cs));
         CK(cudaStreamSynchronize(cs));
+        if (tm) {
+            float m9[9] = {};
+            for (int i = 0; i < 9; i++) cudaEventElapsedTime(&m9[i], ev[i], ev[i + 1]);
+            if ((rounds & 15) == 1) {
+                fprintf(stderr, "[df2t] ctx %.2f | L%.2f %.2f %.2f %.2f %.2f | lm %.2f | topk %.2f | sel %.2f ms%c", m9[0],
+                        m9[1], m9[2], m9[3], m9[4], m9[5], m9[6], m9[7], m9[8], 10);
+            }
+            for (int i = 0; i < 10; i++) cudaEventDestroy(ev[i]);
+        }
         out.assign(hout, hout + DF_DRAFTS);
         return true;
     }
