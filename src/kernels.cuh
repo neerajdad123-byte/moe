@@ -68,6 +68,123 @@ inline void rmsnorm(float* x, const float* delta, const half* w, float* y, int D
     rmsnorm_k<<<rows, 256, 0, st>>>(x, delta, w, y, D, eps);
 }
 
+// ---- K1b: Qwen4 hyper-connections. G residual streams of width D, normalized per stream. ----
+__global__ void rmsnorm_hc_k(const float* __restrict__ x, const half* __restrict__ w, float* __restrict__ y,
+                             int G, int D, float eps) {
+    if (g_skip) return;
+    const int g = blockIdx.x, t = blockIdx.y;
+    const float* xr = x + ((size_t)t * G + g) * D;
+    float* yr = y + ((size_t)t * G + g) * D;
+    const half* wr = w + (size_t)g * D;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += xr[i] * xr[i];
+    float r = rsqrtf(block_sum(ss) / D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) yr[i] = xr[i] * r * (1.f + __half2float(wr[i]));
+}
+inline void rmsnorm_hc(const float* x, const half* w, float* y, int G, int D, float eps, int T, cudaStream_t st) {
+    rmsnorm_hc_k<<<dim3(G, T), 256, 0, st>>>(x, w, y, G, D, eps);
+}
+__global__ void hc_silu_div_k(float* __restrict__ x, int n, float s) {  // x = silu(x / s)
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { float v = x[i] / s; x[i] = v / (1.f + expf(-v)); }
+}
+__global__ void hc_sigmoid_k(float* __restrict__ x, int n, float s, float inv) {  // x = s * sigmoid(x * inv)
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = s / (1.f + expf(-x[i] * inv));
+}
+__global__ void hc_mix_k(const float* __restrict__ hn, const float* __restrict__ w, float* __restrict__ out, int G, int D) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (d >= D) return;
+    const float* b = hn + (size_t)t * G * D;
+    const float* wb = w + (size_t)t * G * D;
+    float s = 0.f;
+    for (int i = 0; i < G; i++) s += wb[i * D + d] * b[i * D + d];
+    out[(size_t)t * D + d] = s / G;
+}
+__global__ void hc_post_k(float* __restrict__ H, const float* __restrict__ o, const float* __restrict__ inj, int G, int D) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    int i = idx / D, d = idx % D;
+    if (i >= G) return;
+    H[((size_t)t * G + i) * D + d] += inj[(size_t)t * G + i] * o[(size_t)t * D + d];
+}
+inline void hc_post(float* H, const float* o, const float* inj, int G, int D, int T, cudaStream_t st) {
+    hc_post_k<<<dim3((G * D + 255) / 256, T), 256, 0, st>>>(H, o, inj, G, D);
+}
+
+// ---- Qwen4 hyper-connection scratch helpers for T-row chunks. The fused down|inject GEMM writes a row of
+// 256+G values; these split it: the down part (256) for the up GEMM, the inject part (G) for hc_post. ----
+__global__ void hc_silu_stride_k(float* __restrict__ x, int n, int stride, float s) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float* p = x + (size_t)blockIdx.y * stride + i;
+    const float v = *p / s;
+    *p = v / (1.f + expf(-v));
+}
+inline void hc_silu_stride(float* x, int T, int n, int stride, float s, cudaStream_t st) {
+    hc_silu_stride_k<<<dim3((n + 255) / 256, T), 256, 0, st>>>(x, n, stride, s);
+}
+__global__ void hc_gather_k(float* __restrict__ dst, const float* __restrict__ src, int n, int src_stride, int src_off) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[(size_t)blockIdx.y * n + i] = src[(size_t)blockIdx.y * src_stride + src_off + i];
+}
+inline void hc_gather(float* dst, const float* src, int T, int n, int src_stride, int src_off, cudaStream_t st) {
+    hc_gather_k<<<dim3((n + 255) / 256, T), 256, 0, st>>>(dst, src, n, src_stride, src_off);
+}
+// H[t][g] = rows[t], for every stream g: the round's token embeddings seed all hyper-connection streams.
+__global__ void seed_hc_k(float* __restrict__ H, const float* __restrict__ rows, int G, int D) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= D) return;
+    H[((size_t)blockIdx.z * G + blockIdx.y) * D + i] = rows[(size_t)blockIdx.z * D + i];
+}
+inline void seed_hc(float* H, const float* rows, int T, int G, int D, cudaStream_t st) {
+    seed_hc_k<<<dim3((D + 255) / 256, G, T), 256, 0, st>>>(H, rows, G, D);
+}
+
+// ---- K1c: Qwen4 PLE (layer 1). gate = sqrt(|sum key*query|/sqrt(D)) * sigmoid; value is a single D vector. ----
+__global__ void ple_gate_k(const float* __restrict__ key, const float* __restrict__ query, float* __restrict__ gate, int G, int D) {
+    const int i = threadIdx.x, t = blockIdx.y;
+    if (i >= G) return;
+    const float* k = key + ((size_t)t * G + i) * D;
+    const float* q = query + ((size_t)t * G + i) * D;
+    float s = 0.f;
+    for (int d = 0; d < D; d++) s += k[d] * q[d];
+    s /= sqrtf((float)D);
+    s = sqrtf(fmaxf(fabsf(s), 1e-6f)) * (s < 0 ? -1.f : 1.f);
+    gate[t * G + i] = 1.f / (1.f + expf(-s));
+}
+__global__ void ple_gated_k(const float* __restrict__ gate, const float* __restrict__ val, float* __restrict__ out, int G, int D) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    const int i = idx / D, d = idx % D;
+    if (i >= G) return;
+    out[((size_t)t * G + i) * D + d] = gate[t * G + i] * val[(size_t)t * D + d];
+}
+// dilated depthwise causal conv (kernel 4, dilation 3) + silu, with a 9-value per-channel state
+__global__ void ple_conv_k(const float* __restrict__ g, const half* __restrict__ w, float* __restrict__ st,
+                           float* __restrict__ out, int C, int T) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= C) return;
+    float* s = st + (size_t)ch * 9;
+    const half* wc = w + (size_t)ch * 4;
+    for (int t = 0; t < T; t++) {
+        const float v = g[(size_t)t * C + ch];
+        float acc = 0.f;
+        for (int k = 0; k < 4; k++) {
+            const int off = 3 * k;
+            acc += __half2float(wc[k]) * (off == 0 ? v : s[off - 1]);
+        }
+        for (int j = 8; j > 0; j--) s[j] = s[j - 1];
+        s[0] = v;
+        out[(size_t)t * C + ch] = acc / (1.f + expf(-acc));
+    }
+}
+__global__ void ple_add_k(float* __restrict__ H, const float* __restrict__ g, const float* __restrict__ c, int G, int D, int T) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (idx >= G * D) return;
+    H[(size_t)t * G * D + idx] += g[(size_t)t * G * D + idx] + c[(size_t)t * G * D + idx];
+}
+__global__ void fill1_k(float* __restrict__ x, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) x[i] = 1.f; }
+
 // ---- K2: dense GEMV, y[O] = W[O,I] (F16 row-major) . x[I] (fp32) ----
 // One warp per row, 16-byte loads (8 halves) per lane. Requires I % 256 == 0. blockIdx.y: one of `rows` packed x / y.
 template <int WARPS>
@@ -205,11 +322,11 @@ constexpr int Q6_SMEM = 96 * 1024;
 template <int NT>
 inline void gemv_q6(const Mat& m, const float* x, float* y, int I, int O, cudaStream_t st) {
     const int sm = NT * (I + I / 8) * 4, nb = std::min(persistent_blocks(), (O + 7) / 8);
-    if (NT <= 2 || sm <= Q6_SMEM) gemv_q6_k<8, NT><<<nb, 256, sm, st>>>(m.q6, m.q6h, m.s, x, y, I, O);
+    if (sm <= Q6_SMEM) gemv_q6_k<8, NT><<<nb, 256, sm, st>>>(m.q6, m.q6h, m.s, x, y, I, O);
     else gemv_q6_k<8, NT, true><<<nb, 256, 0, st>>>(m.q6, m.q6h, m.s, x, y, I, O);
 }
 template <int NT> inline void q6_attr() { CK(cudaFuncSetAttribute(gemv_q6_k<8, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q6_SMEM)); }
-inline void gemv_q6_init() { q6_attr<3>(); q6_attr<4>(); q6_attr<5>(); q6_attr<6>(); q6_attr<7>(); q6_attr<8>(); }
+inline void gemv_q6_init() { q6_attr<1>(); q6_attr<2>(); q6_attr<3>(); q6_attr<4>(); q6_attr<5>(); q6_attr<6>(); q6_attr<7>(); q6_attr<8>(); }
 
 inline void gemv(const Mat& m, const float* x, float* y, int I, int O, cudaStream_t st = 0) {
     constexpr int WARPS = 8;
@@ -1908,7 +2025,8 @@ __global__ void dn_recur_k(const float* __restrict__ conv, int C, const float* _
                            const float* __restrict__ a, const float* __restrict__ b, int ld,
                            const half* __restrict__ A_log, const half* __restrict__ dt_bias,
                            const half* __restrict__ nw, float* __restrict__ S, float* __restrict__ o,
-                           int VH, int KH, float eps, int T, float* __restrict__ S0 = nullptr) {  // S0: the state after token 0
+                           int VH, int KH, float eps, int T, float* __restrict__ S0 = nullptr,
+                           bool sig_gate = false) {  // S0: the state after token 0; sig_gate: Qwen4's sigmoid output gate
     __shared__ float qs[DNK], ks[DNK];
     const int h = blockIdx.x, v = threadIdx.x, kh = h / (VH / KH);
     const float alog = expf(__half2float(A_log[h])), dtb = __half2float(dt_bias[h]), nwv = __half2float(nw[v]);
@@ -1937,7 +2055,8 @@ __global__ void dn_recur_k(const float* __restrict__ conv, int C, const float* _
         for (int i = 0; i < DNK; i++) { col[i] += ks[i] * delta; out += qs[i] * col[i]; }
         float r = rsqrtf(block_sum(out * out) / DNV + eps);
         float zz = z[(size_t)t * ld + h * DNV + v];
-        o[(size_t)t * VH * DNV + h * DNV + v] = out * r * nwv * (zz / (1.f + __expf(-zz)));
+        const float gate = sig_gate ? 1.f / (1.f + __expf(-zz)) : zz / (1.f + __expf(-zz));
+        o[(size_t)t * VH * DNV + h * DNV + v] = out * r * nwv * gate;
         if (t == 0 && S0) {
 #pragma unroll
             for (int i = 0; i < DNK; i++) S0[(size_t)h * DNK * DNV + i * DNV + v] = col[i];
@@ -1952,9 +2071,9 @@ inline void deltanet_core(const float* qkv, const float* z, const float* a, cons
                           const half* conv_w, const half* A_log, const half* dt_bias, const half* nw,
                           float* ring, float* S, float* conv_scratch, float* o,
                           int C, int CKn, int VH, int KH, float eps, int T = 1, cudaStream_t st = 0,
-                          float* S0 = nullptr, float* ring0 = nullptr, size_t rstride = 0) {
+                          float* S0 = nullptr, float* ring0 = nullptr, size_t rstride = 0, bool sig_gate = false) {
     dn_conv_k<<<(C + 255) / 256, 256, 0, st>>>(qkv, ld, conv_w, ring, conv_scratch, C, CKn, T, ring0, rstride);
-    dn_recur_k<<<VH, DNV, 0, st>>>(conv_scratch, C, z, a, b, ld, A_log, dt_bias, nw, S, o, VH, KH, eps, T, S0);
+    dn_recur_k<<<VH, DNV, 0, st>>>(conv_scratch, C, z, a, b, ld, A_log, dt_bias, nw, S, o, VH, KH, eps, T, S0, sig_gate);
 }
 
 // ---- K19: sampling helpers ----

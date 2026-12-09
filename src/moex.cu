@@ -68,6 +68,13 @@ static bool PF_GEMV = getenv("MOEX_PF_GEMV") != nullptr;  // prefill experts on 
 static bool is_attn(int l) { return l % 4 == 3 || l == NL; }  // layer NL = the MTP head's layer
 constexpr int NKEY = (NL + 1) * E;  // expert keys: 40 layers + the MTP layer
 static const char* VERSION = "0.2.0";
+// Qwen4 PLE: 16 n-gram heads, their prime vocabularies/offsets, and the 64-bit token multipliers (from GGUF metadata).
+static const int64_t PLE_VOCAB[16] = {10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189,
+                                      10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339};
+static const int64_t PLE_OFF[16] = {0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960,
+                                    90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747};
+static const int64_t PLE_MUL[3] = {23703573157769LL, 20109073645365LL, 8052911324071LL};
+static const int8_t KV_IQ4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 // Too little RAM to lock every expert (the OS and other programs need ~5 GB): experts come from the SSD as needed.
 static bool low_ram_machine() {
     MEMORYSTATUSEX ms{sizeof ms};
@@ -100,14 +107,34 @@ struct LayerW {
     Mat sh_gu, sh_d, attn_qkv, o, dn_in, out;  // sh_gu=[gate;up], attn_qkv=[q;k;v], dn_in=[qkv;z;a;b]
     KVCache kv;
     float *ring, *S;                                          // state
+    // Qwen4: 4-stream hyper-connections and the layer-1 n-gram PLE
+    Mat hc_a_di, hc_a_up, hc_f_di, hc_f_up, pl_key, pl_value;
+    half *hc_a_norm = nullptr, *hc_f_norm = nullptr;
+    half *pl_nk = nullptr, *pl_nq = nullptr, *pl_nc = nullptr, *pl_conv = nullptr;
 };
 
 struct Engine {
     Container C;
     std::vector<LayerW> L;
     Mat lm_head;
-    half* norm;
+    half* norm = nullptr;
     bool f16 = false;
+    bool q4 = false;         // Qwen4: 4 hyper-connection streams + layer-1 PLE
+    static constexpr int HCG = 4;
+    std::string rootdir;
+    float *H = nullptr, *HN = nullptr, *hmix = nullptr, *hinj = nullptr, *hdi = nullptr, *hup = nullptr;
+    float *Hc = nullptr, *HNc = nullptr, *hmixc = nullptr, *hinjc_a = nullptr, *hinjc_f = nullptr, *hdnc = nullptr, *hupc = nullptr, *hdi_c = nullptr;
+    float *Hm = nullptr, *Hcur = nullptr;  // MTP layer input / the active T-row stream buffer
+    Mat mix_down, mix_up;
+    half* mix_norm = nullptr;
+    float *ple_emb = nullptr, *ple_emb_c = nullptr, *ple_keyv = nullptr, *ple_valv = nullptr, *ple_gatev = nullptr,
+          *ple_gn = nullptr, *ple_convv = nullptr, *ple_state = nullptr, *ple_state_c = nullptr;
+    float *ple_keyc = nullptr, *ple_valc = nullptr, *ple_gatec = nullptr, *ple_gnc = nullptr, *ple_convc = nullptr;
+    FILE* ple_f = nullptr;
+    std::vector<float> ple_host;
+    uint64_t ple_rows = 0;
+    uint32_t ple_rb = 0, ple_dim = 0;
+    std::vector<int> ple_hist;
     bool pin_async = false;  // chat/serve: lock the experts in RAM on a background thread (fast startup)
     std::thread pinner;
     half* qtmp = nullptr;  // F16 staging for quantization, freed after load
@@ -119,9 +146,9 @@ struct Engine {
     // MTP (multi-token prediction): the model's own draft head (mtp.safetensors from tools/fetch_mtp.py). Each decode
     // round runs [token, draft] through the model as one 2-token chunk; a right draft gives 2 tokens for ~1.3x the cost.
     bool has_mtp = false, want_mtp = false;
-    Mat mtp_fc;
-    half *mtp_ne = nullptr, *mtp_nh = nullptr, *mtp_norm = nullptr;
-    float *mtp_cat = nullptr, *lg2 = nullptr, *snap = nullptr, *dlog = nullptr;
+    Mat mtp_fc, mtp_mix_down, mtp_mix_up;
+    half *mtp_ne = nullptr, *mtp_nh = nullptr, *mtp_norm = nullptr, *mtp_mix_norm = nullptr;
+    float *mtp_cat = nullptr, *lg2 = nullptr, *snap = nullptr, *dlog = nullptr, *mtp_cat4 = nullptr, *mtp_hsrc = nullptr;
     uint8_t* vbuf = nullptr;  // the 2-token round's scratch (the prefill scratch lives in expert slots)
     int draft = -1;  // the MTP head's draft
     // MOEX_NGRAM=n (opt-in, n = 2..4): prompt-lookup drafts (src/spec.h). When the context's last n..4 tokens occurred
@@ -217,7 +244,7 @@ struct Engine {
     bool prof = false;
     double tp[8] = {};
 
-    explicit Engine(const char* root, int ctx_) : C(root), ctx(ctx_) {
+    explicit Engine(const char* root, int ctx_) : C(root), ctx(ctx_), rootdir(root) {
         // the expert format, from the scales' type: F32 = int4 gs64 symmetric, U8 = scale and zero point per 32 inputs
         const StTensor& qs = C.at("model.layers.0.mlp.experts.0.qs");
         g_zp = qs.dtype == "U8";
@@ -513,6 +540,7 @@ struct Engine {
         rc_wait += now() - t0;
     }
     void rc_prefetch(int l) {  // the previous layer's prediction, for layer l - 1 + ahead_k
+        if (q4) return;  // q4 does not produce the router-ahead prediction yet
         const int src = l - 1, lt = src + ahead_k;
         if (!ahead_k || src < 0 || lt >= NL) return;
         for (int j = 0; j < TOPK && rc_pf_flying < 8; j++) {
@@ -859,10 +887,31 @@ struct Engine {
         gemv_q6_init();
         size_t vf[5], vtot; CK(cudaMemGetInfo(&vf[0], &vtot));  // VRAM audit: free before load, after weights, after the
                                                                 // F16 staging is freed, after the scratch, after the cache
+        q4 = C.has("model.layers.1.ple.key_proj.weight");
+        if (q4 && ctx > 2048) {
+            fprintf(stderr, "[qwen4] QSA is not implemented; clamping ctx %d -> 2048\n", ctx);
+            ctx = 2048;
+        }
         embed = (const half*)C.map("model.embed_tokens.weight");
         if (!f16) CK(cudaMalloc(&qtmp, (size_t)V * D * 2));  // largest matrix
         lm_head = wmat({{"lm_head.weight", V}}, D, "lm_head");
-        norm = wup("model.norm.weight", D);
+        if (q4) {
+            mix_norm = wup("hyper_connection_mixer.hc_norm.weight", HCG * D);
+            mix_down = wmat({{"hyper_connection_mixer.input_mix_weight_down.weight", 256}}, HCG * D, "mix_down");
+            mix_up = wmat({{"hyper_connection_mixer.input_mix_weight_up.weight", HCG * D}}, 256, "mix_up");
+            const std::string pp = rootdir + "/ple-ngram.bin";
+            ple_f = fopen(pp.c_str(), "rb");
+            if (!ple_f) { fprintf(stderr, "missing %s\n", pp.c_str()); exit(1); }
+            char magic[4]; uint64_t rows; uint32_t dim, rb;
+            if (fread(magic, 1, 4, ple_f) != 4 || memcmp(magic, "PLET", 4) || fread(&rows, 8, 1, ple_f) != 1 ||
+                fread(&dim, 4, 1, ple_f) != 1 || fread(&rb, 4, 1, ple_f) != 1) {
+                fprintf(stderr, "bad %s\n", pp.c_str()); exit(1);
+            }
+            ple_rows = rows; ple_dim = dim; ple_rb = rb;
+            if (dim != 128 || rb != 72) { fprintf(stderr, "PLE table is %llux%u (row %u B); expected 128 dims, 72 B rows\n", (unsigned long long)rows, dim, rb); exit(1); }
+        } else {
+            norm = wup("model.norm.weight", D);
+        }
         // MTP: +7-10% on a 6 GB GPU with every expert in RAM (PLAN.md), so main() turns it on there by default; on
         // low-RAM machines the draft token's extra experts become extra SSD reads (and the own RAM cache needs it off)
         has_mtp = C.has("mtp.fc.weight") && (want_mtp || getenv("MOEX_MTP"));
@@ -871,8 +920,20 @@ struct Engine {
         for (int i = 0; i < NL + has_mtp; i++) {
             std::string p = i < NL ? "model.layers." + std::to_string(i) + "." : "mtp.layers.0.", m = p + "mlp.";
             LayerW& w = L[i];
-            w.in_ln = wup(p + "input_layernorm.weight", D);
-            w.post_ln = wup(p + "post_attention_layernorm.weight", D);
+            if (q4) {
+                w.in_ln = w.post_ln = nullptr;
+                w.hc_a_norm = wup(p + "attn_hyper_connection.hc_norm.weight", HCG * D);
+                w.hc_a_di = wmat({{p + "attn_hyper_connection.input_mix_weight_down.weight", 256},
+                                  {p + "attn_hyper_connection.block_inject_weight.weight", HCG}}, HCG * D, "hc_a_di");
+                w.hc_a_up = wmat({{p + "attn_hyper_connection.input_mix_weight_up.weight", HCG * D}}, 256, "hc_a_up");
+                w.hc_f_norm = wup(p + "mlp_hyper_connection.hc_norm.weight", HCG * D);
+                w.hc_f_di = wmat({{p + "mlp_hyper_connection.input_mix_weight_down.weight", 256},
+                                  {p + "mlp_hyper_connection.block_inject_weight.weight", HCG}}, HCG * D, "hc_f_di");
+                w.hc_f_up = wmat({{p + "mlp_hyper_connection.input_mix_weight_up.weight", HCG * D}}, 256, "hc_f_up");
+            } else {
+                w.in_ln = wup(p + "input_layernorm.weight", D);
+                w.post_ln = wup(p + "post_attention_layernorm.weight", D);
+            }
             w.router = wup2(m + "gate.weight", (int64_t)E * D, m + "shared_expert_gate.weight", D);  // row E: the shared gate
             w.sh_gu = wmat({{m + "shared_expert.gate_proj.weight", SI}, {m + "shared_expert.up_proj.weight", SI}}, D, "sh_gu");
             w.sh_d = wmat({{m + "shared_expert.down_proj.weight", D}}, SI, "sh_d");
@@ -896,12 +957,27 @@ struct Engine {
                 w.ring = falloc((size_t)DC * (CONVK - 1), true);
                 w.S = falloc((size_t)DVH * DNK * DNV, true);
             }
+            if (q4 && i == 1) {
+                w.pl_key = wmat({{p + "ple.key_proj.weight", HCG * D}}, D, "pl_key");
+                w.pl_value = wmat({{p + "ple.value_proj.weight", D}}, D, "pl_value");
+                w.pl_nk = wup(p + "ple.norm_key.weight", HCG * D);
+                w.pl_nq = wup(p + "ple.norm_query.weight", HCG * D);
+                w.pl_nc = wup(p + "ple.norm_conv.weight", HCG * D);
+                w.pl_conv = wup(p + "ple.conv1d.weight", (int64_t)HCG * D * CONVK);
+            }
         }
         if (has_mtp) {
             mtp_fc = wmat({{"mtp.fc.weight", D}}, 2 * D, "mtp_fc");
             mtp_ne = wup("mtp.pre_fc_norm_embedding.weight", D);
-            mtp_nh = wup("mtp.pre_fc_norm_hidden.weight", D);
-            mtp_norm = wup("mtp.norm.weight", D);
+            if (q4) {
+                mtp_nh = wup("mtp.pre_fc_norm_hidden.weight", HCG * D);
+                mtp_mix_norm = wup("mtp.hyper_connection_mixer.hc_norm.weight", HCG * D);
+                mtp_mix_down = wmat({{"mtp.hyper_connection_mixer.input_mix_weight_down.weight", 256}}, HCG * D, "mtp_mix_down");
+                mtp_mix_up = wmat({{"mtp.hyper_connection_mixer.input_mix_weight_up.weight", HCG * D}}, 256, "mtp_mix_up");
+            } else {
+                mtp_nh = wup("mtp.pre_fc_norm_hidden.weight", D);
+                mtp_norm = wup("mtp.norm.weight", D);
+            }
         }
         CK(cudaMemGetInfo(&vf[1], &vtot));
         if (qtmp) { CK(cudaDeviceSynchronize()); CK(cudaFree(qtmp)); qtmp = nullptr; }
@@ -914,10 +990,29 @@ struct Engine {
         conv = falloc(DC); o = falloc(DVH * DNV);
         act = falloc(TOPK * EI); scr = falloc(2 * SI + D + 1); rlog = falloc(E + 1); logits = falloc(V); rw = falloc(TOPK);
         amv = falloc(ARGMAX_BLOCKS + 1);
+        if (q4) {
+            H = falloc(HCG * D); HN = falloc(HCG * D); hmix = falloc(D);
+            hdi = falloc(256 + HCG); hinj = hdi + 256; hup = falloc(HCG * D);
+            ple_emb = falloc(D); ple_keyv = falloc(HCG * D); ple_valv = falloc(D); ple_gatev = falloc(HCG);
+            ple_gn = falloc(HCG * D); ple_convv = falloc(HCG * D); ple_state = falloc((size_t)HCG * D * 9, true);
+            if (has_mtp) {  // the MTP round's T-row scratch (Hc is the main stream, Hm the MTP layer's)
+                Hc = falloc((size_t)VT * HCG * D); HNc = falloc((size_t)VT * HCG * D);
+                hmixc = falloc((size_t)VT * D); hdi_c = falloc((size_t)VT * (256 + HCG));
+                hdnc = falloc((size_t)VT * 256); hupc = falloc((size_t)VT * HCG * D);
+                hinjc_a = falloc((size_t)VT * HCG); hinjc_f = falloc((size_t)VT * HCG);
+                Hm = falloc((size_t)VT * HCG * D); mtp_cat4 = falloc((size_t)VT * HCG * 2 * D);
+                mtp_hsrc = falloc(HCG * D);
+                ple_emb_c = falloc((size_t)VT * D); ple_keyc = falloc((size_t)VT * HCG * D);
+                ple_valc = falloc((size_t)VT * D); ple_gatec = falloc((size_t)VT * HCG);
+                ple_gnc = falloc((size_t)VT * HCG * D); ple_convc = falloc((size_t)VT * HCG * D);
+                ple_state_c = falloc((size_t)VT * HCG * D * 9);
+            }
+        }
         CK(cudaMalloc(&ridx, TOPK * 4)); CK(cudaMalloc(&ams, ARGMAX_BLOCKS * 4));
         CK(cudaMalloc(&slots_d, TOPK * sizeof(void*)));
         apart = falloc(VT * AH * ASPLIT * (AHD + 2));  // decode, or the MTP round's rows
-        alloc_prefill();
+        if (!q4) alloc_prefill();
+        else if (has_mtp) alloc_q4_round();
         if (has_mtp) {
             CK(cudaMalloc(&vbuf, carve_prefill(nullptr, VT)));
             mtp_cat = falloc((size_t)CH * 2 * D); lg2 = falloc((size_t)VT * V); dlog = falloc(V);
@@ -949,9 +1044,10 @@ struct Engine {
         if (!getenv("MOEX_CUDA_FREE")) fr = std::max(fr, std::min(nvml_free(), tot));  // MOEX_CUDA_FREE=1: CUDA's count (smaller cache)
         const size_t reserve = (getenv("MOEX_RESERVE_MB") ? atoi(getenv("MOEX_RESERVE_MB")) : 320) * (1ull << 20);  // env: testing smaller caches
         nslots = (int)((fr - std::min(fr, reserve) + (getenv("MOEX_EXTRA_MB") ? atoll(getenv("MOEX_EXTRA_MB")) << 20 : 0)) / EXPERT_BYTES);  // PROBE
-        nslots = std::min(nslots, NKEY + (int)((carve_prefill(nullptr) + EXPERT_BYTES - 1) / EXPERT_BYTES));  // big GPUs: every expert fits
-        nres = (int)((carve_prefill(nullptr) + EXPERT_BYTES - 1) / EXPERT_BYTES);
-        if (nslots < 3 * nres) { nring = 2; nres = (int)((carve_prefill(nullptr) + EXPERT_BYTES - 1) / EXPERT_BYTES); }  // small GPUs
+        const size_t pfb = q4 ? 0 : carve_prefill(nullptr);
+        nslots = std::min(nslots, NKEY + (int)((pfb + EXPERT_BYTES - 1) / EXPERT_BYTES));  // big GPUs: every expert fits
+        nres = (int)((pfb + EXPERT_BYTES - 1) / EXPERT_BYTES);
+        if (nslots < 3 * nres) { nring = 2; nres = (int)((pfb + EXPERT_BYTES - 1) / EXPERT_BYTES); }  // small GPUs
         if (nslots < nres + 2 * TOPK) { fprintf(stderr, "only %d expert slots fit; need >= %d\n", nslots, 2 * TOPK); exit(1); }
         CK(cudaMalloc(&arena, (size_t)nslots * EXPERT_BYTES));
         CK(cudaMemGetInfo(&vf[4], &vtot));
@@ -970,7 +1066,7 @@ struct Engine {
                     vtot / MB, (vtot - vf[0]) / MB, lmh / MB, (weights - lmh) / MB, router / MB, kv / MB, ctx, kv_turbo ? ", turbo4/turbo3" : ", int8", dn / MB,
                     (vf[2] - vf[3]) / MB, snapb / MB, nslots, nslots * (double)EXPERT_BYTES / MB, nres, vf[4] / MB);
         }
-        carve_prefill(arena + (size_t)(nslots - nres) * EXPERT_BYTES);
+        if (!q4) carve_prefill(arena + (size_t)(nslots - nres) * EXPERT_BYTES);
         slot_of.assign(NKEY, -1); owner.assign(nslots, -1); last.assign(nslots, 0);
         ready.assign(nslots, 0); inflight.assign(nslots, 0);
         auto mapped = [](auto** hp, auto** dp, size_t bytes) {
@@ -1012,6 +1108,10 @@ struct Engine {
             CK(cudaMemsetAsync(L[l].ring, 0, (size_t)DC * (CONVK - 1) * 4, cs));
             CK(cudaMemsetAsync(L[l].S, 0, (size_t)DVH * DNK * DNV * 4, cs));
         }
+        if (q4) {
+            ple_hist.clear();
+            CK(cudaMemsetAsync(ple_state, 0, (size_t)HCG * D * 9 * 4, cs));
+        }
     }
 
     // ---- prompt checkpoints (local) ----
@@ -1022,7 +1122,7 @@ struct Engine {
     // restores the latest checkpoint inside the unchanged prefix and reads only the rest.
     // MOEX_CKPT=N checkpoints kept (default 4, 0 = off); MOEX_CKPT_EVERY=N: one at the first chunk end past every
     // multiple of N prompt positions (default 8192), plus one before every prompt's last token (Session::generate).
-    struct Ckpt { int pos; std::vector<float> st; };
+    struct Ckpt { int pos; std::vector<float> st; std::vector<float> ple; std::vector<int> hist; };
     std::vector<Ckpt> ckpts;   // sorted by pos; each holds the state after positions [0, pos)
     std::vector<float> ckpt_spare;  // an evicted checkpoint's buffer, reused by the next save
     const int ckpt_max = getenv("MOEX_CKPT") ? std::max(0, atoi(getenv("MOEX_CKPT"))) : 4;
@@ -1038,6 +1138,11 @@ struct Engine {
         for (int l = 0; l < NL; l++) if (!is_attn(l)) {
             CK(cudaMemcpyAsync(c.st.data() + o, L[l].ring, CKPT_RING * 4, cudaMemcpyDeviceToHost, cs)); o += CKPT_RING;
             CK(cudaMemcpyAsync(c.st.data() + o, L[l].S, (size_t)DVH * DNK * DNV * 4, cudaMemcpyDeviceToHost, cs)); o += (size_t)DVH * DNK * DNV;
+        }
+        if (q4) {
+            c.ple.resize((size_t)HCG * D * 9);
+            CK(cudaMemcpyAsync(c.ple.data(), ple_state, c.ple.size() * 4, cudaMemcpyDeviceToHost, cs));
+            c.hist = ple_hist;
         }
         CK(cudaStreamSynchronize(cs));
         auto it = std::lower_bound(ckpts.begin(), ckpts.end(), pos, [](const Ckpt& a, int p) { return a.pos < p; });
@@ -1064,6 +1169,10 @@ struct Engine {
             CK(cudaMemcpyAsync(L[l].ring, c.st.data() + o, CKPT_RING * 4, cudaMemcpyHostToDevice, cs)); o += CKPT_RING;
             CK(cudaMemcpyAsync(L[l].S, c.st.data() + o, (size_t)DVH * DNK * DNV * 4, cudaMemcpyHostToDevice, cs)); o += (size_t)DVH * DNK * DNV;
         }
+        if (q4 && c.ple.size() == (size_t)HCG * D * 9) {
+            CK(cudaMemcpyAsync(ple_state, c.ple.data(), c.ple.size() * 4, cudaMemcpyHostToDevice, cs));
+            ple_hist = c.hist;
+        }
         recent.clear(); ngram.reset();
         for (int i = ngram.nmin ? 0 : std::max(0, c.pos - (int)TokList::N); i < c.pos; i++) note(toks[i]);
     }
@@ -1075,10 +1184,152 @@ struct Engine {
     void mark(int i, double& t) { if (prof) { CK(cudaStreamSynchronize(cs)); double n = now(); tp[i] += n - t; t = n; } }
 
     // All of layer l's GPU work: mixer, post norm, router (+ routing to the host, ev_route), then the
+    // Qwen4 hyper-connections: mix the 4 streams into one D-wide block input and apply the block's output back.
+    void hc_pre(const Mat& di, const Mat& up, const half* nrm, const float* src,
+                float* hn, float* hd, float* hu, float* hm, int T) {
+        if (T != 1) { fprintf(stderr, "hc_pre: only one row is supported\n"); exit(1); }  // scratch is one row
+        rmsnorm_hc(src, nrm, hn, HCG, D, EPS, T, cs);
+        if (T == 1) gemv(di, hn, hd, HCG * D, 256 + HCG, cs);  // fused down|inject
+        else gemm(di, hn, hd, T, HCG * D, 256 + HCG, cs);
+        hc_silu_div_k<<<(T * 256 + 255) / 256, 256, 0, cs>>>(hd, T * 256, (float)HCG);
+        if (T == 1) gemv(up, hd, hu, 256, HCG * D, cs);
+        else gemm(up, hd, hu, T, 256, HCG * D, cs);
+        hc_sigmoid_k<<<(T * HCG * D + 255) / 256, 256, 0, cs>>>(hu, T * HCG * D, 1.f, 1.f);
+        hc_mix_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(hn, hu, hm, HCG, D);
+        hc_sigmoid_k<<<(T * HCG + 255) / 256, 256, 0, cs>>>(hd + 256, T * HCG, 2.f, 1.f / (float)HCG);
+        if (getenv("MOEX_Q4_HCMEAN")) {  // debug: plain mean input, unit injection
+            fill1_k<<<(T * HCG * D + 255) / 256, 256, 0, cs>>>(hu, T * HCG * D);
+            fill1_k<<<(T * HCG + 255) / 256, 256, 0, cs>>>(hd + 256, T * HCG);
+        }
+    }
+    void hc_final(const float* src, float* out) {
+        rmsnorm_hc(src, mix_norm, HN, HCG, D, EPS, 1, cs);
+        gemv(mix_down, HN, hdi, HCG * D, 256, cs);
+        hc_silu_div_k<<<1, 256, 0, cs>>>(hdi, 256, (float)HCG);
+        gemv(mix_up, hdi, hup, 256, HCG * D, cs);
+        hc_sigmoid_k<<<(HCG * D + 255) / 256, 256, 0, cs>>>(hup, HCG * D, 1.f, 1.f);
+        if (getenv("MOEX_Q4_HCMEAN")) fill1_k<<<(HCG * D + 255) / 256, 256, 0, cs>>>(hup, HCG * D);
+        hc_mix_k<<<dim3((D + 255) / 256, 1), 256, 0, cs>>>(HN, hup, out, HCG, D);
+    }
+    // PLE: 16 hashed n-gram rows -> 2048 floats. The table rows are IQ4_NL; the history is the last two tokens (EOS resets).
+    void ple_prepare(int tok, int row = -1) {
+        const uint32_t t0 = (uint32_t)tok;
+        const uint32_t t1 = ple_hist.size() > 0 ? (uint32_t)ple_hist.back() : 248044u;
+        const uint32_t t2 = ple_hist.size() > 1 ? (uint32_t)ple_hist[ple_hist.size() - 2] : 248044u;
+        const uint64_t m2u = (uint64_t)t0 * (uint64_t)PLE_MUL[0] ^ (uint64_t)t1 * (uint64_t)PLE_MUL[1];
+        const uint64_t m3u = m2u ^ (uint64_t)t2 * (uint64_t)PLE_MUL[2];
+        const int64_t m2 = (int64_t)m2u, m3 = (int64_t)m3u;  // torch int64 wraps signed; remainder is floor-mod
+        ple_host.resize(D);
+        for (int h = 0; h < 16; h++) {
+            const int64_t d = PLE_VOCAB[h];
+            int64_t r = (h < 8 ? m2 : m3) % d;
+            if (r < 0) r += d;
+            const uint64_t id = (uint64_t)PLE_OFF[h] + (uint64_t)r;
+            if (id >= ple_rows) { fprintf(stderr, "PLE row %llu out of range\n", (unsigned long long)id); exit(1); }
+            uint8_t row[72];
+            _fseeki64(ple_f, 20 + (int64_t)id * ple_rb, SEEK_SET);
+            if (fread(row, 1, ple_rb, ple_f) != ple_rb) { fprintf(stderr, "PLE table read failed\n"); exit(1); }
+            for (int b = 0; b < 4; b++) {
+                half dh; memcpy(&dh, row + b * 18, 2);
+                const float dsc = __half2float(dh);
+                const uint8_t* q = row + b * 18 + 2;
+                for (int j = 0; j < 16; j++) {
+                    ple_host[h * 128 + b * 32 + j] = dsc * KV_IQ4[q[j] & 0xF];
+                    ple_host[h * 128 + b * 32 + 16 + j] = dsc * KV_IQ4[q[j] >> 4];
+                }
+            }
+        }
+        CK(cudaMemcpyAsync(row >= 0 ? ple_emb_c + (size_t)row * D : ple_emb, ple_host.data(), sizeof(float) * D, cudaMemcpyHostToDevice, cs));
+        if (tok == 248044) ple_hist.clear();
+        else { ple_hist.push_back(tok); if (ple_hist.size() > 2) ple_hist.erase(ple_hist.begin()); }
+    }
+    void ple_add_decode(LayerW& w) {
+        gemv(w.pl_key, ple_emb, ple_keyv, D, HCG * D, cs);
+        rmsnorm_hc(ple_keyv, w.pl_nk, ple_convv, HCG, D, EPS, 1, cs);  // separate buffer: rmsnorm_hc is __restrict__
+        gemv(w.pl_value, ple_emb, ple_valv, D, D, cs);
+        rmsnorm_hc(H, w.pl_nq, ple_gn, HCG, D, EPS, 1, cs);
+        ple_gate_k<<<1, HCG, 0, cs>>>(ple_convv, ple_gn, ple_gatev, HCG, D);
+        ple_gated_k<<<(HCG * D + 255) / 256, 256, 0, cs>>>(ple_gatev, ple_valv, ple_keyv, HCG, D);
+        rmsnorm_hc(ple_keyv, w.pl_nc, ple_gn, HCG, D, EPS, 1, cs);
+        ple_conv_k<<<(HCG * D + 255) / 256, 256, 0, cs>>>(ple_gn, w.pl_conv, ple_state, ple_convv, HCG * D, 1);
+        ple_add_k<<<(HCG * D + 255) / 256, 256, 0, cs>>>(H, ple_keyv, ple_convv, HCG, D, 1);
+    }
+
+    // T-row variants for Qwen4's MTP round: the same math as hc_pre/ple_add_decode, batched over the round's rows.
+    void hc_pre_rows(const Mat& di, const Mat& up, const half* nrm, const float* src, float* hm, float* inj, int T) {
+        rmsnorm_hc(src, nrm, HNc, HCG, D, EPS, T, cs);
+        gemm(di, HNc, hdi_c, T, HCG * D, 256 + HCG, cs);  // fused down | inject, row stride 256 + HCG
+        hc_silu_stride(hdi_c, T, 256, 256 + HCG, (float)HCG, cs);
+        hc_gather(hdnc, hdi_c, T, 256, 256 + HCG, 0, cs);
+        gemm(up, hdnc, hupc, T, 256, HCG * D, cs);
+        hc_sigmoid_k<<<(T * HCG * D + 255) / 256, 256, 0, cs>>>(hupc, T * HCG * D, 1.f, 1.f);
+        hc_mix_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(HNc, hupc, hm, HCG, D);
+        hc_gather(inj, hdi_c, T, HCG, 256 + HCG, 256, cs);
+        hc_sigmoid_k<<<(T * HCG + 255) / 256, 256, 0, cs>>>(inj, T * HCG, 2.f, 1.f / (float)HCG);
+    }
+    void hc_mix_w(const float* src, const half* nrm, const Mat& down, const Mat& up, float* out) {
+        rmsnorm_hc(src, nrm, HNc, HCG, D, EPS, 1, cs);
+        gemv(down, HNc, hdi_c, HCG * D, 256, cs);
+        hc_silu_div_k<<<1, 256, 0, cs>>>(hdi_c, 256, (float)HCG);
+        gemv(up, hdi_c, hupc, 256, HCG * D, cs);
+        hc_sigmoid_k<<<(HCG * D + 255) / 256, 256, 0, cs>>>(hupc, HCG * D, 1.f, 1.f);
+        hc_mix_k<<<dim3((D + 255) / 256, 1), 256, 0, cs>>>(HNc, hupc, out, HCG, D);
+    }
+    void ple_add_rows(LayerW& w, int T, bool verify) {
+        if (getenv("MOEX_Q4_NOPLE")) return;
+        gemm(w.pl_key, ple_emb_c, ple_keyc, T, D, HCG * D, cs);
+        rmsnorm_hc(ple_keyc, w.pl_nk, ple_convc, HCG, D, EPS, T, cs);  // separate buffer: rmsnorm_hc is __restrict__
+        gemm(w.pl_value, ple_emb_c, ple_valc, T, D, D, cs);
+        rmsnorm_hc(Hcur, w.pl_nq, ple_gnc, HCG, D, EPS, T, cs);
+        ple_gate_k<<<dim3(1, T), HCG, 0, cs>>>(ple_convc, ple_gnc, ple_gatec, HCG, D);
+        ple_gated_k<<<dim3((HCG * D + 255) / 256, T), 256, 0, cs>>>(ple_gatec, ple_valc, ple_keyc, HCG, D);
+        rmsnorm_hc(ple_keyc, w.pl_nc, ple_gnc, HCG, D, EPS, T, cs);
+        for (int t = 0; t < T; t++) {  // the conv state is sequential: one row at a time, snapshotting it for rollback
+            ple_conv_k<<<(HCG * D + 255) / 256, 256, 0, cs>>>(ple_gnc + (size_t)t * HCG * D, w.pl_conv, ple_state,
+                                                             ple_convc + (size_t)t * HCG * D, HCG * D, 1);
+            if (verify) CK(cudaMemcpyAsync(ple_state_c + (size_t)t * HCG * D * 9, ple_state,
+                                          sizeof(float) * HCG * D * 9, cudaMemcpyDeviceToDevice, cs));
+        }
+        ple_add_k<<<dim3((HCG * D + 255) / 256, T), 256, 0, cs>>>(Hcur, ple_keyc, ple_convc, HCG, D, T);
+    }
+
     // resident experts and the shared expert. Host-independent, so it is captured once as a CUDA graph:
     // ~18 launches at ~7 us each on WDDM become one graph launch.
     void enqueue_layer(int l, bool full = false) {
         LayerW& w = L[l];
+        if (q4) {
+            if (l == 1 && !getenv("MOEX_Q4_NOPLE")) ple_add_decode(w);
+            hc_pre(w.hc_a_di, w.hc_a_up, w.hc_a_norm, H, HN, hdi, hup, hmix, 1);
+            if (is_attn(l)) {
+                gemv(w.attn_qkv, hmix, q, D, AH * 2 * AHD + 2 * AKV * AHD, cs);
+                attn_decode(q, k, v, w.qn, w.kn, qo, w.kv, ag, AH, AKV, pos_d, ctx, ROT, THETA, EPS, 1, 0, cs, apart, ASPLIT);
+                gemv(w.o, ag, tmp, AH * AHD, D, cs);
+            } else {
+                gemv(w.dn_in, hmix, big, D, DC + DVH * DNV + 2 * DVH, cs);
+                deltanet_core(big, z, a, b, DC + DVH * DNV + 2 * DVH, w.conv, w.alog, w.dtb, w.nw, w.ring, w.S, conv, o, DC, CONVK, DVH, DKH, EPS, 1, cs, nullptr, nullptr, 0, true);
+                gemv(w.out, o, tmp, DVH * DNV, D, cs);
+            }
+            hc_post(H, tmp, hinj, HCG, D, 1, cs);
+            hc_pre(w.hc_f_di, w.hc_f_up, w.hc_f_norm, H, HN, hdi, hup, hmix, 1);
+            gemv_f16(w.router, hmix, rlog, D, E + 1, cs);
+            router_topk(rlog, E, TOPK, NORM_TOPK, ridx, rw, cs);
+            route_hits_k<<<1, 32, 0, cs>>>(ridx, rw, TOPK, l * E, table_d, slots_d, hw_d, nh_d, hmask_hd);
+            if (full) export_signal_k<<<1, 256, 0, cs>>>(hmix, ridx, rw, h_hd, ids_hd, w_hd, D, TOPK, seq_d, rflag_hd + l);
+            else {
+                export_route_k<<<(D + 255) / 256, 256, 0, cs>>>(hmix, ridx, rw, h_hd, ids_hd, w_hd, D, TOPK);
+                cudaStreamCaptureStatus cst;
+                CK(cudaStreamIsCapturing(cs, &cst));
+                if (cst == cudaStreamCaptureStatusActive) CK(cudaEventRecordWithFlags(ev_route, cs, cudaEventRecordExternal));
+                else CK(cudaEventRecord(ev_route, cs));
+            }
+            experts_forward(slots_d, hw_d, TOPK, hmix, act, moe, cs, nh_d);
+            shared_expert_add(w.sh_gu, w.sh_d, rlog + E, hmix, moe, scr, D, SI, cs);
+            if (full) {
+                wait_add_k<<<1, 256, 0, cs>>>(moe, y_hd, seq_d, dflag_hd + l, D, abort_hd, l, NL, spin_ns, waited_hd);
+                hc_post(H, moe, hinj, HCG, D, 1, cs);
+            }
+            return;
+        }
         rmsnorm(x, l ? moe : nullptr, w.in_ln, h, D, EPS, 1, cs);  // folds in the previous layer's MoE output
         if (is_attn(l)) {
             gemv(w.attn_qkv, h, q, D, AH * 2 * AHD + 2 * AKV * AHD, cs);  // -> q, k, v
@@ -1316,6 +1567,14 @@ struct Engine {
             CK(cudaEventRecord(ev_hfree[i], cpp));
         }
     }
+    // Qwen4's MTP round streams nothing: the same mapped host/device scratch, sized for VT rows instead of a prompt chunk.
+    void alloc_q4_round() {
+        mapped_alloc(&rows_h, &rows_d, (size_t)VT * D); mapped_alloc(&rwc_h, &rwc_d, (size_t)VT * TOPK);
+        mapped_alloc(&ycpu_h, &ycpu_d, (size_t)VT * D); mapped_alloc(&ridxc_h, &ridxc_d, (size_t)VT * TOPK);
+        mapped_alloc(&items_h, &items_d, (size_t)E); mapped_alloc(&predi_h, &predi_d, (size_t)VT * TOPK);
+        mapped_alloc(&pairs_h, &pairs_d, (size_t)VT * TOPK);
+        ypair_cpu.resize((size_t)VT * TOPK * D);
+    }
 
     // Runs prompt tokens ids[0..n) at positions pos0.. and returns the greedy next token (logits[] filled).
     // Same math as step() except dense projections (fp16 activations on tensor cores) and summation order.
@@ -1323,6 +1582,29 @@ struct Engine {
     // token is picked (returns -1) and the MTP layer's last row gets the real next token; checkpoints are saved at chunk
     // ends every ckpt_every positions either way.
     int prefill(const int* ids, int n, int pos0, int follow = -1) {
+        // Qwen4 first light: the prompt runs through the (correct) per-token path; the chunked streaming prefill comes later.
+        if (q4) {
+            if (pos0 == 0) {
+                ple_hist.clear();
+                CK(cudaMemsetAsync(ple_state, 0, (size_t)HCG * D * 9 * sizeof(float), cs));
+            }
+            gate.reset();
+            if (has_mtp) { carve_prefill(vbuf, VT); Hcur = Hc; }  // the MTP layer's scratch for the prompt's KV rows
+            int next = -1;
+            double pt[5] = {};
+            for (int t = 0; t < n; t++) {  // fill the MTP layer's KV for prompt positions (row t uses the hidden at t-1)
+                if (has_mtp && t >= 1) mtp_layer_q4(mtp_hsrc, ids[t], pos0 + t, pt);
+                next = step(ids[t], pos0 + t, t == n - 1 && follow < 0);
+                if (has_mtp) CK(cudaMemcpyAsync(mtp_hsrc, H, (size_t)HCG * D * 4, cudaMemcpyDeviceToDevice, cs));
+                const int pe = pos0 + t + 1;
+                if (ckpt_max > 0 && ckpt_every > 0 && t + 1 < n && pe / ckpt_every != (pe - 1) / ckpt_every) ckpt_save(pe);
+            }
+            if (has_mtp && n > 0) {  // the MTP layer's last row is the first token after the prompt; it makes the first draft
+                draft = mtp_forward_q4(nullptr, 1, follow >= 0 ? follow : next, pos0 + n, pt, false, nullptr, mtp_hsrc);
+                if (follow < 0) choose_draft(draft, next);
+            }
+            return follow >= 0 ? follow : next;
+        }
         const int LQ = AH * 2 * AHD + 2 * AKV * AHD, LB = DC + DVH * DNV + 2 * DVH;
         int next = -1;
         nvtxRangePushA("prefill");
@@ -1382,11 +1664,46 @@ struct Engine {
         return next;
     }
 
+    // Qwen4's layer over T rows of Hcur (the 4 hyper-connection streams). The MoE tail (shared expert, hc_post) runs
+    // in chunk_layer, like decode's enqueue_layer.
+    void pre_layer_q4(int l, int T, bool verify, bool ev) {
+        const int LQ = AH * 2 * AHD + 2 * AKV * AHD, LB = DC + DVH * DNV + 2 * DVH;
+        LayerW& w = L[l];
+        if (l == 1) ple_add_rows(w, T, verify);
+        hc_pre_rows(w.hc_a_di, w.hc_a_up, w.hc_a_norm, Hcur, hmixc, hinjc_a, T);
+        if (is_attn(l)) {
+            gemm(w.attn_qkv, hmixc, qkvc, T, D, LQ, cs);
+            attn_decode(qkvc, qkvc + AH * 2 * AHD, qkvc + AH * 2 * AHD + AKV * AHD, w.qn, w.kn, qoc, w.kv, agc,
+                        AH, AKV, pos_d, ctx, ROT, THETA, EPS, T, LQ, cs, verify ? apart : nullptr, verify ? ASPLIT : 1);
+            gemm(w.o, agc, tmpc, T, AH * AHD, D, cs);
+        } else {
+            gemm(w.dn_in, hmixc, bigc, T, D, LB, cs);
+            deltanet_core(bigc, bigc + DC, bigc + DC + DVH * DNV, bigc + DC + DVH * DNV + DVH, LB, w.conv, w.alog, w.dtb, w.nw,
+                          w.ring, w.S, convc, oc, DC, CONVK, DVH, DKH, EPS, T, cs,
+                          verify ? snap_S(l) : nullptr, verify ? ring_S(l) : nullptr, RSTRIDE, true);  // Qwen4's gate is sigmoid
+            if (verify && T > 2) {
+                CK(cudaMemcpyAsync(rp_c(l), convc + DC, (size_t)(T - 2) * DC * 4, cudaMemcpyDeviceToDevice, cs));
+                CK(cudaMemcpy2DAsync(rp_a(l), 2 * DVH * 4, bigc + LB + DC + DVH * DNV, LB * 4, 2 * DVH * 4, T - 2, cudaMemcpyDeviceToDevice, cs));
+            }
+            gemm(w.out, oc, tmpc, T, DVH * DNV, D, cs);
+        }
+        hc_post(Hcur, tmpc, hinjc_a, HCG, D, T, cs);
+        hc_pre_rows(w.hc_f_di, w.hc_f_up, w.hc_f_norm, Hcur, hc, hinjc_f, T);
+        gemv_f16(w.router, hc, lgc, D, E, cs, T);  // shared expert's gate comes from sh_gate in shared_rows
+        router_topk(lgc, E, TOPK, NORM_TOPK, ridxc, rwc, cs, T);
+        if (ev) export_route_k<<<(T * D + 255) / 256, 256, 0, cs>>>(hc, ridxc, rwc, rows_d, ridxc_d, rwc_d, T * D, T * TOPK);
+        if (verify) {  // signal the routing, then overlap the shared expert with the host's CPU pairs
+            if (ev) CK(cudaEventRecordWithFlags(ev_route, cs, cudaEventRecordExternal));
+            shared_rows(w, T);
+        }
+    }
+
     // One layer over the T rows in Xc (positions *pos_d..). verify: the MTP round (2 rows, private scratch): no
     // streaming, misses run on the CPU and are admitted to VRAM as in step(); otherwise prefill (streaming).
     // Layer l over T rows of Xc up to the routing (+ the shared expert in the MTP round). ev = false (the MTP round
     // graph): no routing export / event, route_export_k hands the routing to the host instead.
     void pre_layer(int l, int T, bool verify, bool ev = true) {
+                if (q4) { pre_layer_q4(l, T, verify, ev); return; }
                 const int LQ = AH * 2 * AHD + 2 * AKV * AHD, LB = DC + DVH * DNV + 2 * DVH;
                 LayerW& w = L[l];
                 rmsnorm(Xc, l % NL ? moec : nullptr, w.in_ln, hc, D, EPS, T, cs);  // layers 0 and NL (MTP) start fresh
@@ -1536,7 +1853,7 @@ struct Engine {
                     else if (ev_set[l]) { float ms; if (cudaEventElapsedTime(&ms, ev_ma[l], ev_mb[l]) == cudaSuccess) mtp_gwait += ms / 1e3; }
                     CK(cudaEventRecord(ev_ma[l], cs)); ev_set[l] = 0;
                 }
-                if (!verify) shared_rows(w, T);
+                if (!verify) shared_rows(w, T);  // the MTP round's pre_layer does this (inside its graph)
                 // streamed experts: items point at their ring slot; batch k of this list is global batch b0 + k
                 const long long b0 = main_b;
                 std::vector<int> bi;  // item index at each batch's start, then the end
@@ -1615,6 +1932,7 @@ struct Engine {
                 if (verify) { CK(cudaEventRecord(ev_mb[l], cs)); ev_set[l] = 1; }  // read in the next round (completed by then)
                 pairs_reduce_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(ypair, ycpu_d, moec, TOPK, D);
                 gated_add_rows_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(moec, shs, shl, D);
+                if (q4) hc_post(Hcur, moec, hinjc_f, HCG, D, T, cs);  // the block's output back into the 4 streams
                 if (verify) { for (int key : admits_todo) admit(key); admits_todo.clear(); start_admissions(); }
                 if (vs_on) vt[1] += now() - j0;
                 lap(8);
@@ -1707,6 +2025,59 @@ struct Engine {
         if (conf) { double s = 0; for (int i = 0; i < ARGMAX_BLOCKS; i++) s += sexp_h[i]; *conf = 1.0 / s; }
         return draft_map.empty() ? ids_h[0] : draft_map[ids_h[0]];
     }
+    // Qwen4's MTP layer: e_norm (embedding) repeated per stream, h_norm (the main model's 4-stream hidden) over 8192,
+    // per-stream [e_norm | h_norm] -> mtp_fc, then the layer-40 block and the head mixer. hsrc defaults to the round's
+    // main hidden (Hc rows 0..T-1); the chained second draft passes its own saved 4-stream row.
+    int mtp_forward_q4(const int* toks, int T, int last, int pos, double* pt, bool verify, double* conf = nullptr,
+                       float* hsrc = nullptr) {
+        for (int t = 0; t < T; t++) {
+            const int tok = t < T - 1 ? toks[t] : last;
+            for (int i = 0; i < D; i++) rows_h[(size_t)t * D + i] = __half2float(embed[(size_t)tok * D + i]);
+        }
+        copy_k<<<(T * D + 255) / 256, 256, 0, cs>>>(tmpc, rows_d, T * D);
+        rmsnorm(tmpc, nullptr, mtp_ne, Xc, D, EPS, T, cs);  // e_norm
+        if (!hsrc) hsrc = Hc;
+        rmsnorm(hsrc, nullptr, mtp_nh, HNc, HCG * D, EPS, T, cs);  // h_norm over the 4 streams
+        for (int s = 0; s < HCG; s++) {
+            CK(cudaMemcpy2DAsync(mtp_cat4 + (size_t)s * 2 * D, (size_t)HCG * 2 * D * 4, Xc, (size_t)D * 4,
+                                 (size_t)D * 4, T, cudaMemcpyDeviceToDevice, cs));
+            CK(cudaMemcpy2DAsync(mtp_cat4 + (size_t)s * 2 * D + D, (size_t)HCG * 2 * D * 4, HNc + (size_t)s * D,
+                                 (size_t)HCG * D * 4, (size_t)D * 4, T, cudaMemcpyDeviceToDevice, cs));
+        }
+        gemm(mtp_fc, mtp_cat4, Hm, T * HCG, 2 * D, D, cs);
+        set_int_k<<<1, 1, 0, cs>>>(pos_d, pos);
+        float* prev = Hcur;
+        Hcur = Hm;
+        chunk_layer(NL, T, pt, verify);
+        Hcur = prev;
+        hc_mix_w(Hm + (size_t)(T - 1) * HCG * D, mtp_mix_norm, mtp_mix_down, mtp_mix_up, h);
+        gemv(draft_map.empty() ? lm_head : draft_head, h, dlog, D, draft_v, cs);
+        argmax(dlog, draft_v, amv, ams, ids_hd, cs);
+        if (conf) sumexp_k<<<ARGMAX_BLOCKS, 256, 0, cs>>>(dlog, draft_v, amv + ARGMAX_BLOCKS, sexp_hd);
+        CK(cudaStreamSynchronize(cs));
+        if (conf) { double s = 0; for (int i = 0; i < ARGMAX_BLOCKS; i++) s += sexp_h[i]; *conf = 1.0 / s; }
+        return draft_map.empty() ? ids_h[0] : draft_map[ids_h[0]];
+    }
+    // One MTP-layer row: token at pos, the main model's 4-stream hidden at pos-1. Fills the MTP layer's KV row for
+    // prompt positions (the draft itself is not needed there).
+    void mtp_layer_q4(float* hsrc, int tok, int pos, double* pt) {
+        for (int i = 0; i < D; i++) rows_h[i] = __half2float(embed[(size_t)tok * D + i]);
+        copy_k<<<(D + 255) / 256, 256, 0, cs>>>(tmpc, rows_d, D);
+        rmsnorm(tmpc, nullptr, mtp_ne, Xc, D, EPS, 1, cs);
+        rmsnorm(hsrc, nullptr, mtp_nh, HNc, HCG * D, EPS, 1, cs);
+        for (int s = 0; s < HCG; s++) {
+            CK(cudaMemcpy2DAsync(mtp_cat4 + (size_t)s * 2 * D, (size_t)HCG * 2 * D * 4, Xc, (size_t)D * 4,
+                                 (size_t)D * 4, 1, cudaMemcpyDeviceToDevice, cs));
+            CK(cudaMemcpy2DAsync(mtp_cat4 + (size_t)s * 2 * D + D, (size_t)HCG * 2 * D * 4, HNc + (size_t)s * D,
+                                 (size_t)HCG * D * 4, (size_t)D * 4, 1, cudaMemcpyDeviceToDevice, cs));
+        }
+        gemm(mtp_fc, mtp_cat4, Hm, HCG, 2 * D, D, cs);
+        set_int_k<<<1, 1, 0, cs>>>(pos_d, pos);
+        float* prev = Hcur;
+        Hcur = Hm;
+        chunk_layer(NL, 1, pt, false);
+        Hcur = prev;
+    }
     // MOEX_MTP2=theta (default 0.5, 0 = off; greedy): a second draft per round by running the MTP layer once more on the
     // first draft (fed its own output state); proposed only when the head gives it probability >= theta, verified as a
     // 3-row round. Teacher-forced checks with 2 drafts (and forced rollbacks to rows 0 / 1) match 1-draft KL (PLAN.md).
@@ -1786,6 +2157,7 @@ struct Engine {
         shared_rows(L[l], T);
         pairs_reduce_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(ypair, ycpu_d, moec, TOPK, D);
         gated_add_rows_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(moec, shs, shl, D);
+        if (q4) hc_post(Hcur, moec, hinjc_f, HCG, D, T, cs);
     }
     int rows_T = 1;
     // test: MOEX_TEST_STALL=layer:ms:every (the host stalls before that layer's done flag)
@@ -1812,6 +2184,7 @@ struct Engine {
                 wait_add_k<<<1, 256, 0, cs>>>(nullptr, nullptr, seq_d, dflag_hd + l, 0, abort_hd, l, NL, spin_ns, rwait_hd, r_use);
                 pairs_reduce_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(ypair, ycpu_d, moec, TOPK, D, r_use);
                 gated_add_rows_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(moec, shs, shl, D);
+                if (q4) hc_post(Hcur, moec, hinjc_f, HCG, D, T, cs);
             } });
             if (!g) { rgraph_off = true; return false; }
         }
@@ -1947,6 +2320,7 @@ struct Engine {
         drafts.resize(K); dqs.resize(K);
         double pt[5] = {}, t0 = now();
         const double tr = t0;
+        std::vector<std::vector<int>> hist_after;  // Qwen4 PLE history after each row, for the rollback
         vcaptured = false;
         mtp_rounds++;
         nvtxRangePushA("mtp round");
@@ -1955,14 +2329,28 @@ struct Engine {
             const int tok = t ? drafts[t - 1] : y;
             for (int i = 0; i < D; i++) rows_h[(size_t)t * D + i] = __half2float(embed[(size_t)tok * D + i]);
         }
-        copy_k<<<(T * D + 255) / 256, 256, 0, cs>>>(Xc, rows_d, T * D);
+        if (q4) {
+            if (!getenv("MOEX_Q4_NOPLE")) {
+                for (int t = 0; t < T; t++) {
+                    ple_prepare(t ? drafts[t - 1] : y, t);  // the layer-1 PLE add consumes these rows
+                    hist_after.push_back(ple_hist);
+                }
+            }
+            Hcur = Hc;
+            seed_hc(Hc, rows_d, T, HCG, D, cs);
+        } else copy_k<<<(T * D + 255) / 256, 256, 0, cs>>>(Xc, rows_d, T * D);
         set_int_k<<<1, 1, 0, cs>>>(pos_d, p);
         if (!(step_graph && !prof && !trace && !rgraph_off && !(getenv("MOEX_ROUND_GRAPH") && atoi(getenv("MOEX_ROUND_GRAPH")) == 0) && round_layers(T, pt)))
             for (int l = 0; l < NL; l++) chunk_layer(l, T, pt, true);
         CK(cudaStreamSynchronize(cs)); mt[1] += now() - t0; t0 = now();
         vpt[0] += pt[0]; vpt[1] += pt[2];
-        rmsnorm(Xc, moec, norm, hc, D, EPS, T, cs);  // Xc = final hidden at p .. p+K
-        gemm(lm_head, hc, lg2, T, D, V, cs);
+        if (q4) {  // per-row final mixer, then the real lm_head for verification
+            for (int t = 0; t < T; t++) hc_final(Hc + (size_t)t * HCG * D, hmixc + (size_t)t * D);
+            gemm(lm_head, hmixc, lg2, T, D, V, cs);
+        } else {
+            rmsnorm(Xc, moec, norm, hc, D, EPS, T, cs);  // Xc = final hidden at p .. p+K
+            gemm(lm_head, hc, lg2, T, D, V, cs);
+        }
         CK(cudaStreamSynchronize(cs)); mt[2] += now() - t0; t0 = now();
         // greedy: p and q one-hot, a draft is kept iff it is its row's argmax
         auto row_dist = [&](int r) { picks++; float* sv = logits; logits = lg2 + (size_t)r * V; auto d = token_dist(); logits = sv; return d; };
@@ -1975,22 +2363,34 @@ struct Engine {
         for (int t = 0; t < a; t++) note(drafts[t]);
         if (a < K) {  // keep rows 0..a (KV rows after p+a hold rejected drafts; they are overwritten when fed)
             dn_rollback(a);
+            if (q4 && !getenv("MOEX_Q4_NOPLE")) {  // PLE's conv state and history follow the same accepted prefix
+                CK(cudaMemcpyAsync(ple_state, ple_state_c + (size_t)a * HCG * D * 9, sizeof(float) * HCG * D * 9,
+                                   cudaMemcpyDeviceToDevice, cs));
+                ple_hist = hist_after[a];
+            }
             CK(cudaStreamSynchronize(cs));
             rb_n[a > 0]++; rb_t[a > 0] += now() - t0;
             mt[4] += now() - t0; t0 = now();
         }
         if (!vcaptured) (ng_draft ? gate.ng : gate.head).add(a + 1, deterministic ? 1.0 + 0.1 * (T - 2) : now() - tr);
         const std::vector<int> kept(drafts.begin(), drafts.begin() + a);
-        choose_draft(mtp_forward(kept.data(), a + 1, out.back(), p + 1, pt, true), out.back());
+        choose_draft(q4 ? mtp_forward_q4(kept.data(), a + 1, out.back(), p + 1, pt, true)
+                        : mtp_forward(kept.data(), a + 1, out.back(), p + 1, pt, true), out.back());
         if (mtp2 > 0 && !ng_draft && samp.temp <= 0.f && p + a + 3 < ctx) {  // chained draft from row a's MTP output state
-            CK(cudaMemcpyAsync(Xc, Xc + (size_t)a * D, D * 4, cudaMemcpyDeviceToDevice, cs));
             double c = 0;
-            const int d2 = mtp_forward(nullptr, 1, draft, p + a + 2, pt, true, &c);
+            int d2;
+            if (q4) {  // the chained input is the MTP block's 4-stream output for row a (before its head mixer)
+                CK(cudaMemcpyAsync(mtp_hsrc, Hm + (size_t)a * HCG * D, (size_t)HCG * D * 4, cudaMemcpyDeviceToDevice, cs));
+                d2 = mtp_forward_q4(nullptr, 1, draft, p + a + 2, pt, true, &c, mtp_hsrc);
+            } else {
+                CK(cudaMemcpyAsync(Xc, Xc + (size_t)a * D, D * 4, cudaMemcpyDeviceToDevice, cs));
+                d2 = mtp_forward(nullptr, 1, draft, p + a + 2, pt, true, &c);
+            }
             m2_tried++;
             if (c >= mtp2) { drafts = {draft, d2}; dqs = {{{draft, 1.0}}, {{d2, 1.0}}}; m2_used++; }
         }
         mt[3] += now() - t0;
-        carve_prefill(arena + (size_t)(nslots - nres) * EXPERT_BYTES);
+        if (!q4) carve_prefill(arena + (size_t)(nslots - nres) * EXPERT_BYTES);
         nvtxRangePop();
         return out;
     }
@@ -2098,7 +2498,12 @@ struct Engine {
         poll_admissions();
         flush_table();
         for (int i = 0; i < D; i++) h_h[i] = __half2float(embed[(size_t)tok * D + i]);
-        copy_k<<<(D + 255) / 256, 256, 0, cs>>>(x, h_hd, D);
+        if (q4) {
+            for (int s = 0; s < HCG; s++) copy_k<<<(D + 255) / 256, 256, 0, cs>>>(H + s * D, h_hd, D);
+            if (!getenv("MOEX_Q4_NOPLE")) ple_prepare(tok);
+        } else {
+            copy_k<<<(D + 255) / 256, 256, 0, cs>>>(x, h_hd, D);
+        }
         set_int_k<<<1, 1, 0, cs>>>(pos_d, pos);
         set_int_k<<<1, 1, 0, cs>>>(seq_d, ++seq);
         set_int_k<<<1, 1, 0, cs>>>(skip_d, 0);
@@ -2182,7 +2587,8 @@ struct Engine {
         graph_watch(((volatile int*)abort_h)[0] == seq, sgraph_streak, sgraph_off, "decode step graph");
         if (((volatile int*)abort_h)[0] == seq) { fallbacks++; set_int_k<<<1, 1, 0, cs>>>(skip_d, 0); if (y_pending) add_k<<<(D + 255) / 256, 256, 0, cs>>>(moe, y_hd, D); }
         else for (int l = 0; l < NL; l++) gpu_wait_s += ((volatile long long*)waited_h)[l] * 1e-9;
-        rmsnorm(x, moe, norm, h, D, EPS, 1, cs);
+        if (q4) hc_final(H, h);
+        else rmsnorm(x, moe, norm, h, D, EPS, 1, cs);
         if (want_logits) gemv(lm_head, h, logits, D, V, cs);
         const double a0 = now();  // admissions overlap the lm_head; their copies wait for this token's graph
         poll_admissions();  // frees the stages of finished copies (their table updates land before the next graph)
@@ -2201,7 +2607,12 @@ struct Engine {
             tokens++;
             note(tok);
             for (int i = 0; i < D; i++) h_h[i] = __half2float(embed[(size_t)tok * D + i]);
-            copy_k<<<(D + 255) / 256, 256, 0, cs>>>(x, h_hd, D);  // zero-copy from the mapped host row
+            if (q4) {
+                for (int s = 0; s < HCG; s++) copy_k<<<(D + 255) / 256, 256, 0, cs>>>(H + s * D, h_hd, D);
+                if (!getenv("MOEX_Q4_NOPLE")) ple_prepare(tok);
+            } else {
+                copy_k<<<(D + 255) / 256, 256, 0, cs>>>(x, h_hd, D);  // zero-copy from the mapped host row
+            }
             set_int_k<<<1, 1, 0, cs>>>(pos_d, pos);
         }
         for (int l = from; l < NL; l++) {
@@ -2219,7 +2630,7 @@ struct Engine {
                 for (int j = 0; j < TOPK; j++) rec[4 + j] = (int16_t)ids_h[j];
                 fwrite(rec, sizeof rec, 1, trace);
             }
-            if (trace_ahead) write_ahead(l);
+            if (trace_ahead && !q4) write_ahead(l);
             clock++;
             int nm = 0, mkey[TOPK], mall[TOPK];
             const uint8_t* mq[TOPK]; const float* msc[TOPK]; float mw[TOPK];
@@ -2246,8 +2657,17 @@ struct Engine {
                 ht[3] += now() - c1;
                 hs[1][2] += c1 - c0; hs[1][3] += now() - c1;
             }
+            if (q4) hc_post(H, moe, hinj, HCG, D, 1, cs);
             hs[nm > 0][0] += h1 - h0; hs[nm > 0][1] += h2 - h1; hs[nm > 0][4]++;
             mark(1, t);
+        }
+        if (q4) {
+            hc_final(H, h);
+            if (!want_logits) return -1;
+            gemv(lm_head, h, logits, D, V, cs);
+            int next = pick_token();
+            mark(2, t);
+            return next;
         }
         const float* pending = moe;
         // the last MoE output is folded into x here, or by the next token's first norm
@@ -2325,6 +2745,15 @@ int main(int argc, char** argv) {
     if (argc == 1 && GetConsoleProcessList(cps, 2) == 1) atexit([] { fprintf(stderr, "\nPress Enter to close this window."); getchar(); });
 #endif
     if (!has_avx2()) { fprintf(stderr, "moex needs a CPU with AVX2 and FMA (Intel Haswell / AMD Zen or newer).\n"); return 1; }
+#ifdef _WIN32
+    if (const char* pr = getenv("MOEX_PRIORITY")) {  // decode is CPU-miss bound: high wins a noisy desktop's cores
+        DWORD pc = HIGH_PRIORITY_CLASS;
+        if (!strcmp(pr, "above")) pc = ABOVE_NORMAL_PRIORITY_CLASS;
+        else if (!strcmp(pr, "normal") || !strcmp(pr, "0")) pc = 0;
+        else if (strcmp(pr, "high") && strcmp(pr, "1")) pc = 0;
+        if (pc) SetPriorityClass(GetCurrentProcess(), pc);
+    }
+#endif
     std::string model = default_model_dir(), only;
     std::string mode, system_prompt;
     bool think = false, samp_set = false, n_set = false, warm = false;
@@ -2650,6 +3079,10 @@ int main(int argc, char** argv) {
                 (double)st.misses / dec, 1e3 * st.cpu / dec, st.admits);
         fprintf(stderr, "    host ms/tok: launch %.2f  wait-routing %.2f  cpu-misses %.2f  admissions %.2f | TTFT %.2f s | step graph %s, fallbacks %lld, GPU waited on CPU %.2f ms/tok\n",
                 1e3 * st.ht[0] / dec, 1e3 * st.ht[1] / dec, 1e3 * st.ht[2] / dec, 1e3 * st.ht[3] / dec, st.ttft, eng.step_graph ? "on" : "off", eng.fallbacks, 1e3 * st.gwait / dec);
+        if (eng.has_mtp && eng.mtp_rounds)
+            fprintf(stderr, "    mtp: %lld rounds, draft accepted %.1f%%, %.2f tokens/round%s\n", eng.mtp_rounds,
+                    100.0 * eng.mtp_acc / std::max(1LL, eng.mtp_drafted), 1.0 + (double)eng.mtp_acc / eng.mtp_rounds,
+                    eng.round_fallbacks ? " (round graph fallbacks)" : "");
     };
     if (!trace_path.empty() && !(eng.trace = fopen(trace_path.c_str(), "wb"))) { fprintf(stderr, "cannot write %s\n", trace_path.c_str()); return 1; }
     if (!ahead_path.empty() && (trace_path.empty() || !(eng.trace_ahead = fopen(ahead_path.c_str(), "wb")))) {

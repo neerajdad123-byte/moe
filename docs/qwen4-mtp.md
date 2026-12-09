@@ -1,0 +1,121 @@
+# Qwen4-35B-A3B: native MTP and the lossless speed ceiling
+
+Machine: RTX 4050 Laptop 6 GB (188 GB/s measured in PLAN.md), i7-13650HX (20 threads),
+24 GB DDR5. Model: `Qwen4-35B-A3B-Q4_K_M` imported natively (int4 gs64 experts, int8
+dense, int6 `dn_out`/`lm_head`/`sh_d`), 6.14 GB VRAM total, 18.6 GB of experts locked in RAM.
+
+Prompt for the numbers below: the first 256 tokens of `models/q4_256.ids` (English capitals
+list), greedy, `--ctx 2048`. "tok/s" is decode only; TTFT is reported separately.
+
+## TL;DR
+
+| config | tok/s | notes |
+|---|---|---|
+| no-MTP, **strict lossless** (`MOEX_FAST=0`) | **41.1** | 6.5 ms CPU misses, GPU idle 4.6 ms/tok |
+| MTP, per-layer round | 44.7 | +8% |
+| **MTP + q4 whole-round graph + high priority** | **51.0–51.4** | median of 3 runs; 75.8% acceptance, 2.40 tokens/round |
+| MTP + round graph, short 5-token prompt | 50.6 | 83.3% acceptance, 2.55 tokens/round |
+
+MTP + the round graph is **+24% over the strict-lossless baseline**. The round graph output
+is bit-identical to the per-layer MTP output (token-for-token diff empty).
+
+**Lossless caveat:** MTP verifies every draft against the target model's own argmax, and the
+round graph reproduces the per-layer round exactly. The emitted stream can still differ from
+`--no-mtp` on a near-tie because the round sums the MoE in a different order (one article in
+255 tokens here: "the Philippines" vs "Philippines"). That is floating-point ordering, not a
+model-quality change; the same property exists in the Qwen3.6 MTP.
+
+## Run table
+
+All runs had `MOEX_FAST=0 MOEX_DEFER=0 MOEX_MTP_DEFER=0`. `hit` = VRAM expert hit rate.
+
+| run | prompt | tok/s | hit | miss/tok | CPU ms/tok | GPU wait ms/tok | acceptance | log |
+|---|---|---|---|---|---|---|---|---|
+| int8 no-MTP | long | 41.52 / 41.06 (high) | 87.3% | 40.7 | 6.5–6.7 | 4.7 | — | `E2_int8_long`, `H0_nomtp_long` |
+| MTP container no-MTP | long | 37.67 | 87.3% | 40.7 | 8.8 | 7.0 | — | `E4_mtpno-mtp_long` |
+| MTP per-layer | long | 44.74 | 87.6% | 49.0 | 8.4 | 5.8 | 74.9% | `E4_mtpmtp_long` |
+| MTP round graph | long | 50.98 / 51.00 / 51.36 / 47.23 | 87.4% | 49.8 | 6.3–8.2 | 3.2–3.4 | 75.8% | `E6_*`, `H1_*` |
+| MTP round graph | short | 46.93 / 50.61 (high) | 81.5% | 73.5 | 5.4–8.0 | 5.4 | 83.3% | `E7_*`, `H2_*` |
+| MTP + q6 all dense | long | 45.74 | 87.6% | 47.2 | 8.7 | 5.3 | 80.2% | `E9b_*` (rejected) |
+| q6 all dense no-MTP | long | 43.18 | 87.5% | 40.1 | 5.8 | — | — | `E3_*` (rejected) |
+| MTP2=0 (one draft) | long | 48.09 | 86.3% | 49.9 | 7.1 | — | 80.3% | `E10_*` (rejected) |
+| MTP2=0.7 | long | 46.50 | 87.6% | 46.9 | 9.0 | — | 80.5% | `E10_*` (rejected) |
+| MTP + n-gram drafts | long | 41.66 | 88.0% | 48.9 | 9.8 | — | 70.2% | `E12_*` (rejected) |
+| 16/20 CPU threads | long | 20.69 / 20.33 | — | 37.3 | 32.4 / 33.3 | 30.6 | — | `L2_*` (rejected) |
+| reserve 128 vs 320 | long | 44.5 vs 44.5 | 88.3% | 37.3 | 6.2 | — | — | `L4_*` (no change) |
+
+## What moved the needle
+
+1. **q4 native MTP** (T-row verify, q4 DeltaNet sigmoid gate, per-row PLE/DeltaNet rollback,
+   MTP-layer prompt KV fill, q4 MTP forward and head mixer). 44.7 tok/s vs 37.7 for the same
+   container without MTP.
+2. **q4 whole-round graph** (`round_layers` now captures the q4 HC pre/post + shared expert +
+   `hc_post`, with the PLE precomputed per round). 44.7 -> 51.0 tok/s. The graph and per-layer
+   paths produce identical tokens.
+3. **High process priority** (`MOEX_PRIORITY=high`, or `start /high`). The CPU miss path is the
+   critical path; priority removes most of the desktop-load variance: 47–51 before, 51.0–51.4
+   after.
+4. **MTP accepts 76–83%** with 2.4–2.55 tokens/round. The prompt-KV fill added to q4 prefill is
+   what makes this work (without it, the MTP layer's attention had no prompt rows).
+
+## Rejected (measured, not guesses)
+
+- **q6 on all dense matrices.** Coherent but slower: 43.2 no-MTP (vs 41.5 int8) and 45.7 MTP
+  (vs 51.0). The wide int6 matrices (`dn_in` 12288, `attn_qkv` 9216) fall to the global-x GEMV
+  at 2–3 rows, costing more than the bytes saved. The earlier 44.5 tok/s q6 run was a
+  prompt-specific cache effect (Chinese word-list prompt), not a real gain.
+  *Fixed along the way:* `gemv_q6` forced the dynamic-shared-memory path for 1–2 rows even when
+  the tile exceeded `Q6_SMEM` (96 KB), so `--q6 dn_in` + MTP failed CUDA capture with invalid
+  shared memory. It now uses the global-x variant when the tile does not fit, and sets the
+  attribute for NT=1/2.
+- **More CPU threads.** 16 or 20 threads collapse to 32 ms/token; 8 (the engine's default cap)
+  is the P-core sweet spot on this CPU.
+- **Smaller VRAM reserve** (320 -> 128 MB): +72 slots, no speed change (44.5 vs 44.5).
+- **n-gram drafts**: 70.2% acceptance, 2.30 tokens/round, slower than the MTP head here.
+- **MTP2 0 / 0.7**: 48.1 / 46.5 vs 51.0 at the default 0.5.
+
+## Where the time goes
+
+Strict lossless at 41 tok/s: GPU compute 12.7 ms/token, CPU misses 6.5 ms (partly overlapped),
+GPU idle waiting on the CPU 4.6 ms. The expert cache holds 1897 of 10240 slots (18.5%) and
+hits 87%; the 41 misses/token are memory-bound in the int8/VNNI CPU kernel. MTP amortizes the
+dense weights and the q6 `lm_head` over 2.4 tokens per round, which is most of its win.
+
+Roofline: about 2.64 GB of VRAM traffic per strict token (lm_head 0.41, DeltaNet 0.96, QSA
+0.27, HC 0.34, routers 0.04, shared 0.12, resident experts 0.49) against 188 GB/s = 14 ms,
+so 41 tok/s is ~58% of the raw bandwidth ceiling; the round graph is what recovers most of
+the rest.
+
+## Next (not done)
+
+- **Chunked q4 prefill.** TTFT for 256 prompt tokens is 6.3–6.9 s because q4 still runs the
+  prompt one token at a time (`step`), plus one MTP-layer row per prompt token. The T-row
+  `pre_layer_q4` and `chunk_layer` paths exist; the work is the CH-sized PLE staging and
+  re-enabling the arena prefill carve for q4. Expected ~1 s TTFT at the Qwen3.6 prefill rate.
+- **A Qwen4 draft rank.** `DRAFT_RANK` is Qwen3.6's vocabulary ranking; regenerate it for the
+  248k Qwen4 vocabulary (draft-only, zero quality risk).
+- **Free display VRAM.** The ~1 GB the display holds in hybrid mode is ~550 expert slots.
+  Closing video/browser windows during a benchmark is worth more than any remaining tuning.
+- **CPU affinity** to the P-cores (8 logical) if Windows still schedules the pool on E-cores.
+
+## Reproduce
+
+Run from the workspace root (the folder holding `repo/` and `models/`); `$P` is the
+256-token prompt from the run table.
+
+```powershell
+$env:MOEX_FAST="0"; $P = (Get-Content .\models\q4_256.ids) -join ","
+
+# strict lossless baseline
+.\repo\build\moex.exe --model .\models\q4-moex --ids $P --n 256 --ctx 2048
+
+# best lossless: native MTP + round graph + high priority
+$env:MOEX_PRIORITY="high"
+.\repo\build\moex.exe --model .\models\q4-moex-mtp --mtp --ids $P --n 256 --ctx 2048
+```
+
+`--no-mtp` on the MTP container is the control. `MOEX_MTP2`, `MOEX_NGRAM`, `MOEX_CPU_THREADS`,
+`MOEX_RESERVE_MB` are the tuning knobs tried above; leave them at their defaults.
+
+Raw logs: `models/E*.log`, `models/H*.log`, `models/L*.log` (not committed; decode stats are
+stderr, token ids stdout — `repo/tools/toktool.exe <tokenizer.json> dec` prints them as text).

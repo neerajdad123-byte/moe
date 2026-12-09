@@ -18,6 +18,7 @@ struct Tokenizer {
     std::unordered_map<std::string, int> vocab;      // byte-level token string -> id
     std::vector<std::string> id2tok;                 // id -> byte-level token string (added tokens: their content)
     std::unordered_map<std::string, int> merge_rank; // "a b" -> rank
+    bool ignore_merges = false;                      // Qwen4's tokenizer-compat
     std::vector<std::pair<std::string, int>> added;  // added tokens, longest first
     std::vector<char> is_special;                    // id -> special (skipped when decoding for display)
     uint32_t byte2cp[256];
@@ -52,6 +53,11 @@ struct Tokenizer {
             if (j[p] == ']') break;
             merge_rank[jstr(j, p)] = r;
             skip_ws(j, p); if (j[p] == ',') p++;
+        }
+        size_t im = j.find("\"ignore_merges\"", m);
+        if (im != std::string::npos) {
+            size_t iv = j.find_first_not_of(" :", im + 15);
+            if (iv != std::string::npos) ignore_merges = j.compare(iv, 4, "true") == 0;
         }
         // added tokens: [{"id": N, "content": "...", ..., "special": bool}, ...]
         size_t a = j.find("\"added_tokens\""), ae = j.find(']', j.find('[', a));
@@ -220,7 +226,7 @@ private:
             auto it = merge_rank.find(sy[l].s + " " + sy[r].s);
             if (it != merge_rank.end()) q.push({it->second, l, r, sy[l].s.size(), sy[r].s.size()});
         };
-        for (int k = 0; k + 1 < (int)sy.size(); k++) queue_pair(k, k + 1);
+        for (int k = 0; k + 1 < (int)sy.size(); k++) queue_pair(k, k + 1);  // ignore_merges is a HF fast-path flag; merges still apply
         while (!q.empty()) {
             const Cand c = q.top(); q.pop();
             if (sy[c.l].next != c.r || sy[c.l].s.size() != c.ll || sy[c.r].s.size() != c.lr) continue;  // stale

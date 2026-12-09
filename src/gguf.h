@@ -35,6 +35,13 @@ static const char* GG_SUPPORTED = "F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1,
                                    "IQ3_XXS, IQ3_S, MXFP4";
 
 // elements and bytes per block; false for a type moex does not read
+// Qwen4 PLE metadata hardcoded by the engine; the importer must see the same arrays in the GGUF.
+static const int64_t GG_PLE_VOCAB[16] = {10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189,
+                                         10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339};
+static const int64_t GG_PLE_OFF[16] = {0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960,
+                                       90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747};
+static const int64_t GG_PLE_MUL[3] = {23703573157769LL, 20109073645365LL, 8052911324071LL};
+
 static bool gg_block(uint32_t t, int& n, int& bytes) {
     switch (t) {
         case GG_F32: n = 1; bytes = 4; return true;
@@ -351,6 +358,23 @@ struct Gguf {
     uint64_t size = 0;
 
     explicit Gguf(const std::string& path) {
+        load_part(path);
+        // split GGUFs: the first part names the rest ("...-00001-of-00003.gguf")
+        const size_t of = path.rfind("-of-");
+        if (of != std::string::npos) {
+            const size_t dash = path.rfind('-', of - 1);
+            if (dash != std::string::npos) {
+                const int no = atoi(path.substr(dash + 1, of - dash - 1).c_str());
+                const int n = atoi(path.substr(of + 4).c_str());
+                if (no == 1 && n > 1) for (int i = 2; i <= n; i++) {
+                    char sfx[24];
+                    snprintf(sfx, sizeof sfx, "-%05d-of-%05d.gguf", i, n);
+                    load_part(path.substr(0, dash) + sfx);
+                }
+            }
+        }
+    }
+    void load_part(const std::string& path) {
 #ifdef _WIN32
         HANDLE f = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (f == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path);
@@ -416,7 +440,7 @@ private:
                 if (n > size) throw std::runtime_error("GGUF header is corrupt");
                 for (uint64_t j = 0; j < n; j++) { if (at == 8) v.strs.push_back(rstr()); else v.nums.push_back(rnum(at)); }
             } else v.num = rnum(v.type);
-            kv[k] = std::move(v);
+            kv.emplace(k, std::move(v));  // split GGUF: part 1's metadata wins
         }
         std::vector<std::pair<std::string, uint64_t>> offs;
         for (uint64_t i = 0; i < nt; i++) {
@@ -475,7 +499,7 @@ static const char* GG_TOK_MID = R"(  "normalizer": {"type": "NFC"},
   "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": "", "end_of_word_suffix": "", "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
 )";
 
-static std::string gg_tokenizer_json(const Gguf& g) {
+static std::string gg_tokenizer_json(const Gguf& g, bool ignore_merges = false) {
     const Gguf::Kv *tok = g.get("tokenizer.ggml.tokens"), *ty = g.get("tokenizer.ggml.token_type"), *mg = g.get("tokenizer.ggml.merges");
     if (!tok || !ty || !mg || tok->strs.size() != ty->nums.size()) throw std::runtime_error("the GGUF has no complete BPE tokenizer (tokens, token_type, merges)");
     std::string o = "{\n  \"version\": \"1.0\",\n  \"truncation\": null,\n  \"padding\": null,\n  \"added_tokens\": [";
@@ -495,7 +519,13 @@ static std::string gg_tokenizer_json(const Gguf& g) {
         if ((int)ty->nums[i] == 1) { o += std::string(first ? "\n" : ",\n") + "      \"" + jesc(tok->strs[i]) + "\": " + std::to_string(i); first = false; }
     o += "\n    },\n    \"merges\": [";
     for (size_t i = 0; i < mg->strs.size(); i++) o += std::string(i ? ",\n" : "\n") + "      \"" + jesc(mg->strs[i]) + "\"";
-    return o + "\n    ]\n  }\n}\n";
+    o += "\n    ]\n  }\n}\n";
+    if (ignore_merges) {  // Qwen4's tokenizer-compat sets ignore_merges: true
+        const std::string a = "\"ignore_merges\": false", b = "\"ignore_merges\": true";
+        size_t p = o.find(a);
+        if (p != std::string::npos) o.replace(p, a.size(), b);
+    }
+    return o;
 }
 
 // safetensors writer: the header first (sizes are known up front), then each tensor from its fill callback
@@ -607,6 +637,249 @@ static void gg_check_shape(const Gguf& g, bool& mtp) {
     }
 }
 
+// ---- Qwen4 (qwen4exp): 40 layers, 4 hyper-connection streams, PLE at layer 1 ----
+static void gg_check_shape_q4(const Gguf& g) {
+    auto num = [&](const std::string& k) -> double {
+        const Gguf::Kv* v = g.get("qwen4exp." + k);
+        if (!v) throw std::runtime_error("GGUF metadata qwen4exp." + k + " is missing");
+        return v->num;
+    };
+    const std::pair<const char*, double> want[] = {
+        {"embedding_length", 2048}, {"attention.head_count", 16}, {"attention.head_count_kv", 2}, {"attention.key_length", 256},
+        {"attention.value_length", 256}, {"expert_count", 256}, {"expert_used_count", 8}, {"expert_feed_forward_length", 512},
+        {"expert_shared_feed_forward_length", 512}, {"ssm.conv_kernel", 4}, {"ssm.state_size", 128}, {"ssm.group_count", 16},
+        {"ssm.time_step_rank", 32}, {"ssm.inner_size", 4096}, {"full_attention_interval", 4}, {"rope.freq_base", 1e7},
+        {"hyper_connection.count", 4}, {"hyper_connection.low_rank", 256}, {"attention.indexer.head_count", 4},
+        {"attention.indexer.key_length", 128}, {"attention.indexer.top_k", 2048}, {"ple.ngram_size", 3},
+        {"ple.heads_per_ngram", 8}, {"ple.conv_kernel", 4}, {"embedding_length_per_layer_input", 128}};
+    for (auto& [k, v] : want)
+        if (num(k) != v) throw std::runtime_error(std::string("this GGUF has qwen4exp.") + k + " = " + std::to_string(num(k)) +
+                                                  "; moex runs only the 35B-A3B shape (" + std::to_string(v) + ")");
+    const double eps = num("attention.layer_norm_rms_epsilon");
+    if (std::fabs(eps - 1e-6) > 1e-8) throw std::runtime_error("this GGUF's RMSNorm epsilon is " + std::to_string(eps));
+    const Gguf::Kv* rs = g.get("qwen4exp.rope.dimension_sections");
+    if (!rs || rs->nums.size() < 3 || rs->nums[0] != 11 || rs->nums[1] != 11 || rs->nums[2] != 10 ||
+        (rs->nums.size() > 3 && rs->nums[3] != 0))
+        throw std::runtime_error("this GGUF's rope sections are not [11, 11, 10, 0]");
+    const Gguf::Kv* pl = g.get("qwen4exp.ple.layers");
+    if (!pl || pl->nums.size() != 1 || (int)pl->nums[0] != 1) throw std::runtime_error("this GGUF's PLE layer is not 1");
+    const Gguf::Kv *hv = g.get("qwen4exp.ple.head_vocab_sizes"), *ho = g.get("qwen4exp.ple.head_offsets"),
+                   *lm = g.get("qwen4exp.ple.layer_multipliers");
+    if (!hv || hv->nums.size() != 16 || !ho || ho->nums.size() != 16 || !lm || lm->nums.size() != 3)
+        throw std::runtime_error("this GGUF's PLE head arrays are missing or the wrong length");
+    for (int i = 0; i < 16; i++)
+        if ((int64_t)hv->nums[i] != GG_PLE_VOCAB[i] || (int64_t)ho->nums[i] != GG_PLE_OFF[i])
+            throw std::runtime_error("this GGUF's PLE head vocab/offsets differ from moex's");
+    for (int i = 0; i < 3; i++)
+        if ((int64_t)lm->nums[i] != GG_PLE_MUL[i]) throw std::runtime_error("this GGUF's PLE token multipliers differ from moex's");
+    const Gguf::Kv* tok = g.get("tokenizer.ggml.tokens");
+    if (!tok || tok->strs.size() != 248320) throw std::runtime_error("this GGUF's vocabulary is not 248320 tokens");
+    const Gguf::Kv* pre = g.get("tokenizer.ggml.pre");
+    if (pre && pre->str != "qwen4" && pre->str != "qwen35")
+        throw std::runtime_error("this GGUF's pre-tokenizer is " + pre->str + "; moex uses qwen4");
+    const double bc = num("block_count");
+    if (bc != 40 && bc != 41) throw std::runtime_error("this GGUF has " + std::to_string((int)bc) + " blocks; moex runs 40");
+    auto chk = [&](const std::string& n, std::vector<int64_t> ne) {
+        const Gguf::Tensor& x = g.at(n);
+        int bn, bb;
+        if (!gg_block(x.type, bn, bb)) throw std::runtime_error("tensor " + n + " is " + gg_type_name(x.type) + "; moex imports " + GG_SUPPORTED);
+        if (x.ne != ne) throw std::runtime_error("tensor " + n + " has an unexpected shape");
+    };
+    chk("token_embd.weight", {2048, 248320}); chk("output.weight", {2048, 248320});
+    chk("per_layer_token_embd.weight", {128, 160003584});
+    if (g.at("per_layer_token_embd.weight").type != GG_IQ4_NL)
+        throw std::runtime_error("this GGUF's n-gram table is " + gg_type_name(g.at("per_layer_token_embd.weight").type) +
+                                 "; moex reads IQ4_NL");
+    chk("output_hc_norm.weight", {8192}); chk("output_hc_down.weight", {8192, 256}); chk("output_hc_up.weight", {256, 8192});
+    for (int l = 0; l < 40; l++) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        chk(p + "ffn_gate_inp.weight", {2048, 256}); chk(p + "ffn_gate_inp_shexp.weight", {2048});
+        chk(p + "ffn_gate_shexp.weight", {2048, 512}); chk(p + "ffn_up_shexp.weight", {2048, 512}); chk(p + "ffn_down_shexp.weight", {512, 2048});
+        chk(p + "ffn_gate_exps.weight", {2048, 512, 256}); chk(p + "ffn_up_exps.weight", {2048, 512, 256}); chk(p + "ffn_down_exps.weight", {512, 2048, 256});
+        chk(p + "hc_attn_norm.weight", {8192}); chk(p + "hc_attn_down_inject.weight", {8192, 260}); chk(p + "hc_attn_up.weight", {256, 8192});
+        chk(p + "hc_ffn_norm.weight", {8192}); chk(p + "hc_ffn_down_inject.weight", {8192, 260}); chk(p + "hc_ffn_up.weight", {256, 8192});
+        if (l % 4 == 3) {
+            chk(p + "attn_q.weight", {2048, 8192}); chk(p + "attn_k.weight", {2048, 512}); chk(p + "attn_v.weight", {2048, 512});
+            chk(p + "attn_output.weight", {4096, 2048}); chk(p + "attn_q_norm.weight", {256}); chk(p + "attn_k_norm.weight", {256});
+            chk(p + "indexer.q_proj.weight", {2048, 512}); chk(p + "indexer.k_proj.weight", {2048, 128});
+            chk(p + "indexer.q_norm.weight", {128}); chk(p + "indexer.k_norm.weight", {128});
+        } else {
+            chk(p + "attn_qkv_gate.weight", {2048, 12288}); chk(p + "ssm_beta_alpha.weight", {2048, 64});
+            chk(p + "ssm_out.weight", {4096, 2048}); chk(p + "ssm_a", {32}); chk(p + "ssm_dt.bias", {32});
+            chk(p + "ssm_conv1d.weight", {4, 8192}); chk(p + "ssm_norm.weight", {128});
+        }
+        if (l == 1) {
+            chk(p + "ple_key.weight", {2048, 8192}); chk(p + "ple_value.weight", {2048, 2048});
+            chk(p + "ple_norm_key.weight", {8192}); chk(p + "ple_norm_query.weight", {8192}); chk(p + "ple_norm_conv.weight", {8192});
+            chk(p + "ple_conv1d.weight", {4, 8192});
+        }
+    }
+}
+
+// Qwen4 MTP sidecar: one full-attention block (blk.40) plus the nextn head.
+static void gg_check_mtp_q4(const Gguf& g) {
+    const Gguf::Kv* a = g.get("general.architecture");
+    if (!a || a->str != "qwen4exp")
+        throw std::runtime_error("MTP: the file's architecture is " + (a ? a->str : std::string("unknown")) + ", not qwen4exp");
+    auto chk = [&](const std::string& n, std::vector<int64_t> ne) {
+        const Gguf::Tensor& x = g.at(n);
+        int bn, bb;
+        if (!gg_block(x.type, bn, bb)) throw std::runtime_error("tensor " + n + " is " + gg_type_name(x.type));
+        if (x.ne != ne) throw std::runtime_error("tensor " + n + " has an unexpected shape");
+    };
+    chk("blk.40.attn_q.weight", {2048, 8192}); chk("blk.40.attn_k.weight", {2048, 512});
+    chk("blk.40.attn_v.weight", {2048, 512}); chk("blk.40.attn_output.weight", {4096, 2048});
+    chk("blk.40.attn_q_norm.weight", {256}); chk("blk.40.attn_k_norm.weight", {256});
+    chk("blk.40.indexer.q_proj.weight", {2048, 512}); chk("blk.40.indexer.k_proj.weight", {2048, 128});
+    chk("blk.40.indexer.q_norm.weight", {128}); chk("blk.40.indexer.k_norm.weight", {128});
+    chk("blk.40.hc_attn_norm.weight", {8192}); chk("blk.40.hc_attn_down_inject.weight", {8192, 260});
+    chk("blk.40.hc_attn_up.weight", {256, 8192});
+    chk("blk.40.hc_ffn_norm.weight", {8192}); chk("blk.40.hc_ffn_down_inject.weight", {8192, 260});
+    chk("blk.40.hc_ffn_up.weight", {256, 8192});
+    chk("blk.40.ffn_gate_inp.weight", {2048, 256}); chk("blk.40.ffn_gate_inp_shexp.weight", {2048});
+    chk("blk.40.ffn_gate_shexp.weight", {2048, 512}); chk("blk.40.ffn_up_shexp.weight", {2048, 512});
+    chk("blk.40.ffn_down_shexp.weight", {512, 2048});
+    chk("blk.40.ffn_gate_exps.weight", {2048, 512, 256}); chk("blk.40.ffn_up_exps.weight", {2048, 512, 256});
+    chk("blk.40.ffn_down_exps.weight", {512, 2048, 256});
+    chk("blk.40.nextn.eh_proj.weight", {4096, 2048}); chk("blk.40.nextn.enorm.weight", {2048});
+    chk("blk.40.nextn.hnorm.weight", {8192}); chk("blk.40.nextn.hc_head_norm.weight", {8192});
+    chk("blk.40.nextn.hc_head_down.weight", {8192, 256}); chk("blk.40.nextn.hc_head_up.weight", {256, 8192});
+}
+
+// The Qwen4 layer: fused GGUF rows are split (attn_qkv_gate = qkv|z, ssm_beta_alpha = b|a, hc_*_down_inject = down|inject).
+static void gg_dense_layer_q4(const Gguf& g, int l, const std::string& pre, std::vector<GgOut>& out) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    enum Fix { NONE, NORM, ROWS, QKV, COLS, ALOG, VEC, CONV };
+    auto add = [&](const std::string& gname, const std::string& name, std::vector<int64_t> shape, Fix fix) {
+        uint64_t n = 1;
+        for (auto d : shape) n *= d;
+        out.push_back({pre + name, "F16", shape, n * 2, [&g, gname, fix, shape](uint8_t* dst) {
+            std::vector<float> w = g.all(gname);
+            const int64_t cols = shape.back();
+            if (fix == NORM) for (auto& v : w) v -= 1.0f;
+            if (fix == ROWS) gg_unperm_rows(w, 0, (int64_t)shape[0] / GG_VH, cols);
+            if (fix == QKV) gg_unperm_rows(w, 4096, GG_HD, cols);
+            if (fix == CONV) gg_unperm_rows(w, 4096, GG_HD, 4);
+            if (fix == VEC || fix == ALOG) gg_unperm_rows(w, 0, 1, 1);
+            if (fix == ALOG) for (auto& v : w) v = std::log(-v);
+            if (fix == COLS) {
+                std::vector<float> c(w);
+                for (int64_t r = 0; r < shape[0]; r++)
+                    for (int h = 0; h < GG_VH; h++) memcpy(&w[r * cols + h * GG_HD], &c[r * cols + gg_vhead_src(h) * GG_HD], GG_HD * 4);
+            }
+            for (size_t i = 0; i < w.size(); i++) ((uint16_t*)dst)[i] = gg_f2h(w[i]);
+        }});
+    };
+    auto add_rows = [&](const std::string& gname, const std::string& name, std::vector<int64_t> shape, Fix fix, int64_t r0, int64_t nr) {
+        uint64_t n = 1;
+        for (auto d : shape) n *= d;
+        out.push_back({pre + name, "F16", shape, n * 2, [&g, gname, fix, shape, r0, nr](uint8_t* dst) {
+            std::vector<float> full = g.all(gname);
+            const int64_t cols = shape.back();
+            std::vector<float> w(full.begin() + r0 * cols, full.begin() + (r0 + nr) * cols);
+            if (fix == NORM) for (auto& v : w) v -= 1.0f;
+            if (fix == ROWS) gg_unperm_rows(w, 0, (int64_t)shape[0] / GG_VH, cols);
+            if (fix == QKV) gg_unperm_rows(w, 4096, GG_HD, cols);
+            if (fix == CONV) gg_unperm_rows(w, 4096, GG_HD, 4);
+            if (fix == VEC || fix == ALOG) gg_unperm_rows(w, 0, 1, 1);
+            if (fix == ALOG) for (auto& v : w) v = std::log(-v);
+            for (size_t i = 0; i < w.size(); i++) ((uint16_t*)dst)[i] = gg_f2h(w[i]);
+        }});
+    };
+    add(p + "hc_attn_norm.weight", "attn_hyper_connection.hc_norm.weight", {8192}, NORM);
+    add_rows(p + "hc_attn_down_inject.weight", "attn_hyper_connection.input_mix_weight_down.weight", {256, 8192}, NONE, 0, 256);
+    add_rows(p + "hc_attn_down_inject.weight", "attn_hyper_connection.block_inject_weight.weight", {4, 8192}, NONE, 256, 4);
+    add(p + "hc_attn_up.weight", "attn_hyper_connection.input_mix_weight_up.weight", {8192, 256}, NONE);
+    add(p + "hc_ffn_norm.weight", "mlp_hyper_connection.hc_norm.weight", {8192}, NORM);
+    add_rows(p + "hc_ffn_down_inject.weight", "mlp_hyper_connection.input_mix_weight_down.weight", {256, 8192}, NONE, 0, 256);
+    add_rows(p + "hc_ffn_down_inject.weight", "mlp_hyper_connection.block_inject_weight.weight", {4, 8192}, NONE, 256, 4);
+    add(p + "hc_ffn_up.weight", "mlp_hyper_connection.input_mix_weight_up.weight", {8192, 256}, NONE);
+    add(p + "ffn_gate_inp.weight", "mlp.gate.weight", {256, 2048}, NONE);
+    add(p + "ffn_gate_inp_shexp.weight", "mlp.shared_expert_gate.weight", {1, 2048}, NONE);
+    add(p + "ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight", {512, 2048}, NONE);
+    add(p + "ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight", {512, 2048}, NONE);
+    add(p + "ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight", {2048, 512}, NONE);
+    if (g.has(p + "attn_q.weight")) {
+        add(p + "attn_q.weight", "self_attn.q_proj.weight", {8192, 2048}, NONE);
+        add(p + "attn_k.weight", "self_attn.k_proj.weight", {512, 2048}, NONE);
+        add(p + "attn_v.weight", "self_attn.v_proj.weight", {512, 2048}, NONE);
+        add(p + "attn_output.weight", "self_attn.o_proj.weight", {2048, 4096}, NONE);
+        add(p + "attn_q_norm.weight", "self_attn.q_norm.weight", {256}, NORM);
+        add(p + "attn_k_norm.weight", "self_attn.k_norm.weight", {256}, NORM);
+        add(p + "indexer.q_proj.weight", "self_attn.indexer.q_proj.weight", {512, 2048}, NONE);
+        add(p + "indexer.k_proj.weight", "self_attn.indexer.k_proj.weight", {128, 2048}, NONE);
+        add(p + "indexer.q_norm.weight", "self_attn.indexer.q_norm.weight", {128}, NORM);
+        add(p + "indexer.k_norm.weight", "self_attn.indexer.k_norm.weight", {128}, NORM);
+    } else {
+        add_rows(p + "attn_qkv_gate.weight", "linear_attn.in_proj_qkv.weight", {8192, 2048}, QKV, 0, 8192);
+        add_rows(p + "attn_qkv_gate.weight", "linear_attn.in_proj_z.weight", {4096, 2048}, ROWS, 8192, 4096);
+        add_rows(p + "ssm_beta_alpha.weight", "linear_attn.in_proj_b.weight", {32, 2048}, ROWS, 0, 32);
+        add_rows(p + "ssm_beta_alpha.weight", "linear_attn.in_proj_a.weight", {32, 2048}, ROWS, 32, 32);
+        add(p + "ssm_out.weight", "linear_attn.out_proj.weight", {2048, 4096}, COLS);
+        add(p + "ssm_a", "linear_attn.A_log", {32}, ALOG);
+        add(p + "ssm_dt.bias", "linear_attn.dt_bias", {32}, VEC);
+        add(p + "ssm_conv1d.weight", "linear_attn.conv1d.weight", {8192, 1, 4}, CONV);
+        add(p + "ssm_norm.weight", "linear_attn.norm.weight", {128}, NONE);
+    }
+    if (l == 1) {
+        add(p + "ple_key.weight", "ple.key_proj.weight", {8192, 2048}, NONE);
+        add(p + "ple_value.weight", "ple.value_proj.weight", {2048, 2048}, NONE);
+        add(p + "ple_norm_key.weight", "ple.norm_key.weight", {8192}, NORM);
+        add(p + "ple_norm_query.weight", "ple.norm_query.weight", {8192}, NORM);
+        add(p + "ple_norm_conv.weight", "ple.norm_conv.weight", {8192}, NORM);
+        add(p + "ple_conv1d.weight", "ple.conv1d.weight", {8192, 1, 4}, NONE);
+    }
+    std::sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.name < b.name; });
+}
+
+// The 20B n-gram table stays a sidecar: the engine reads the rows it needs straight from this file.
+static void gg_write_ple_table(const Gguf& g, const std::string& dir) {
+    const Gguf::Tensor& t = g.at("per_layer_token_embd.weight");
+    const uint64_t rows = t.n / t.ne[0];
+    const uint32_t dim = (uint32_t)t.ne[0], rb = (uint32_t)t.row_bytes;
+    FILE* f = fopen((dir + "/ple-ngram.bin").c_str(), "wb");
+    if (!f) throw std::runtime_error("cannot write ple-ngram.bin");
+    const char magic[4] = {'P', 'L', 'E', 'T'};
+    if (fwrite(magic, 1, 4, f) != 4 || fwrite(&rows, 8, 1, f) != 1 || fwrite(&dim, 4, 1, f) != 1 || fwrite(&rb, 4, 1, f) != 1) {
+        fclose(f); throw std::runtime_error("cannot write ple-ngram.bin header");
+    }
+    const uint64_t total = rows * rb, step = 64ull << 20;
+    for (uint64_t o = 0; o < total; o += step) {
+        const uint64_t n = std::min(step, total - o);
+        if (fwrite(t.data + o, 1, n, f) != n) { fclose(f); throw std::runtime_error("cannot write ple-ngram.bin"); }
+    }
+    fclose(f);
+}
+
+static std::string gg_config_q4(const Gguf& g, const std::string& srcname) {
+    auto arr = [&](const char* k) {
+        const Gguf::Kv* v = g.get(std::string("qwen4exp.") + k);
+        std::string s = "[";
+        if (v) for (size_t i = 0; i < v->nums.size(); i++) { if (i) s += ","; s += std::to_string((long long)v->nums[i]); }
+        return s + "]";
+    };
+    auto num = [&](const char* k, double d) { const Gguf::Kv* v = g.get(std::string("qwen4exp.") + k); return v ? v->num : d; };
+    std::string o = "{";
+    o += "\"architectures\":[\"Qwen4MoeForCausalLM\"],\"model_type\":\"qwen4_moe_text\",";
+    o += "\"hidden_size\":2048,\"num_hidden_layers\":40,\"num_experts\":256,\"num_experts_per_tok\":8,";
+    o += "\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512,";
+    o += "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,";
+    o += "\"hc_count\":" + std::to_string((long long)num("hyper_connection.count", 4)) + ",";
+    o += "\"hc_lowrank\":" + std::to_string((long long)num("hyper_connection.low_rank", 256)) + ",";
+    o += "\"indexer_n_heads\":" + std::to_string((long long)num("attention.indexer.head_count", 4)) + ",";
+    o += "\"indexer_head_dim\":" + std::to_string((long long)num("attention.indexer.key_length", 128)) + ",";
+    o += "\"indexer_budget\":" + std::to_string((long long)num("attention.indexer.top_k", 2048)) + ",";
+    o += "\"indexer_compress_ratio\":4,";
+    o += "\"ple_layer_ids\":[2],\"ple_embed_dim\":2048,\"ple_conv_kernel_size\":4,\"ngram_size\":3,\"heads_per_ngram\":8,";
+    o += "\"ple_head_vocab_sizes\":" + arr("ple.head_vocab_sizes") + ",";
+    o += "\"ple_head_offsets\":" + arr("ple.head_offsets") + ",";
+    o += "\"ple_layer_multipliers\":" + arr("ple.layer_multipliers") + ",";
+    o += "\"ple_table_rows\":160003584,\"ple_table_dim\":128,\"ple_table_type\":\"IQ4_NL\",";
+    o += "\"vocab_size\":248320,\"rms_norm_eps\":1e-06,\"tie_word_embeddings\":false,";
+    o += "\"moex_source\":\"" + jesc(srcname) + "\"}";
+    return o;
+}
+
 // The dense tensors of block l under their container names, mapped back to the HF originals: RMSNorm weights are
 // stored as 1 + w (all but the DeltaNet ssm_norm), DeltaNet value heads reordered, A_log stored as -exp(A_log).
 static void gg_dense_layer(const Gguf& g, int l, const std::string& pre, std::vector<GgOut>& out) {
@@ -694,14 +967,14 @@ static double gg_experts(const Gguf& g, int l, std::vector<uint8_t>& q, std::vec
 }
 
 // One layer's (or the MTP layer's) safetensors file, laid out like the downloaded container: scales, dense, packed
-static void gg_write_layer(const Gguf& g, int l, const std::string& pre, const std::string& path, const std::vector<GgOut>& extra, double& err) {
+static void gg_write_layer(const Gguf& g, int l, const std::string& pre, const std::string& path, const std::vector<GgOut>& extra, double& err, bool q4 = false) {
     std::vector<uint8_t> q, s;
     err = gg_experts(g, l, q, s);
     std::vector<GgOut> ts, dense(extra);
     for (int e = 0; e < GG_E; e++)
         ts.push_back({pre + "mlp.experts." + std::to_string(e) + ".qs", "U8", {(int64_t)GG_EXPERT_S}, GG_EXPERT_S,
                       [&s, e](uint8_t* d) { memcpy(d, (const uint8_t*)s.data() + e * GG_EXPERT_S, GG_EXPERT_S); }});
-    gg_dense_layer(g, l, pre, dense);
+    if (q4) gg_dense_layer_q4(g, l, pre, dense); else gg_dense_layer(g, l, pre, dense);
     ts.insert(ts.end(), dense.begin(), dense.end());
     for (int e = 0; e < GG_E; e++)
         ts.push_back({pre + "mlp.experts." + std::to_string(e) + ".merged_weight", "U8", {(int64_t)GG_EXPERT_Q}, GG_EXPERT_Q,
@@ -720,6 +993,19 @@ static GgOut gg_f16_tensor(const Gguf& g, const std::string& gname, const std::s
     }};
 }
 
+static void gg_write_mtp(const Gguf& g, const std::string& dir) {
+    std::vector<GgOut> extras = {
+        gg_f16_tensor(g, "blk.40.nextn.eh_proj.weight", "mtp.fc.weight", {2048, 4096}, false),
+        gg_f16_tensor(g, "blk.40.nextn.enorm.weight", "mtp.pre_fc_norm_embedding.weight", {2048}, true),
+        gg_f16_tensor(g, "blk.40.nextn.hnorm.weight", "mtp.pre_fc_norm_hidden.weight", {8192}, true),
+        gg_f16_tensor(g, "blk.40.nextn.hc_head_norm.weight", "mtp.hyper_connection_mixer.hc_norm.weight", {8192}, true),
+        gg_f16_tensor(g, "blk.40.nextn.hc_head_down.weight", "mtp.hyper_connection_mixer.input_mix_weight_down.weight", {256, 8192}, false),
+        gg_f16_tensor(g, "blk.40.nextn.hc_head_up.weight", "mtp.hyper_connection_mixer.input_mix_weight_up.weight", {8192, 256}, false),
+    };
+    double err;
+    gg_write_layer(g, 40, "mtp.layers.0.", dir + "/mtp.safetensors", extras, err, true);
+}
+
 // `moex import FILE.gguf [--out DIR]`
 static int import_gguf(const std::string& src, std::string out) {
     namespace fs = std::filesystem;
@@ -732,11 +1018,18 @@ static int import_gguf(const std::string& src, std::string out) {
         }
         if (fs::exists(out)) { fprintf(stderr, "%s already exists: choose another folder with --out DIR\n", out.c_str()); return 1; }
         Gguf g(src);
-        bool mtp = false;
-        gg_check_shape(g, mtp);
+        bool mtp = false, q4 = false;
+        const Gguf::Kv* arch = g.get("general.architecture");
+        if (arch && arch->str == "qwen4exp") {
+            q4 = true;
+            gg_check_shape_q4(g);
+            const Gguf::Kv* bc = g.get("qwen4exp.block_count");
+            if (bc && (int)bc->num == 41) fprintf(stderr, "note: block 40 (the MTP head) is not imported; moex runs Qwen4 without multi-token prediction\n");
+        }
+        else gg_check_shape(g, mtp);
         const Gguf::Kv* name = g.get("general.name");
         const uint64_t need = 40ull * (GG_E * (GG_EXPERT_Q + GG_EXPERT_S) + 80000000ull) + 2ull * 248320 * 2048 * 2 +
-                              (mtp ? GG_E * (GG_EXPERT_Q + GG_EXPERT_S) + 80000000ull : 0);
+                              (q4 ? 14000000000ull : 0) + (mtp ? GG_E * (GG_EXPERT_Q + GG_EXPERT_S) + 80000000ull : 0);
         fs::create_directories(fs::path(out).parent_path().empty() ? fs::path(".") : fs::path(out).parent_path());
         const auto sp = fs::space(fs::path(out).parent_path().empty() ? fs::path(".") : fs::path(out).parent_path());
         fprintf(stderr, "Importing %s (%s)\n  into %s\n  needs %.1f GB of disk (%.1f GB free); the GGUF itself is not changed or needed afterwards.\n",
@@ -749,17 +1042,28 @@ static int import_gguf(const std::string& src, std::string out) {
         for (int l = 0; l < 40; l++) {
             char fn[64]; snprintf(fn, sizeof fn, "/model-%05d.safetensors", l);
             double e;
-            gg_write_layer(g, l, "model.layers." + std::to_string(l) + ".", part + fn, {}, e);
+            gg_write_layer(g, l, "model.layers." + std::to_string(l) + ".", part + fn, {}, e, q4);
             worst = std::max(worst, e);
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             fprintf(stderr, "\r  layer %2d/40 (experts requantized to int4, worst rel. error %.3f)  %.0f s, ~%.0f s left   ",
                     l + 1, e, sec, sec / (l + 1) * (39 - l));
         }
         fprintf(stderr, "\n  embeddings and output head\n");
-        gg_write_st(part + "/model-globals.safetensors", {
-            gg_f16_tensor(g, g.has("output.weight") ? "output.weight" : "token_embd.weight", "lm_head.weight", {248320, 2048}, false),
-            gg_f16_tensor(g, "token_embd.weight", "model.embed_tokens.weight", {248320, 2048}, false),
-            gg_f16_tensor(g, "output_norm.weight", "model.norm.weight", {2048}, true)});
+        if (q4) {
+            gg_write_st(part + "/model-globals.safetensors", {
+                gg_f16_tensor(g, "output.weight", "lm_head.weight", {248320, 2048}, false),
+                gg_f16_tensor(g, "token_embd.weight", "model.embed_tokens.weight", {248320, 2048}, false),
+                gg_f16_tensor(g, "output_hc_norm.weight", "hyper_connection_mixer.hc_norm.weight", {8192}, true),
+                gg_f16_tensor(g, "output_hc_down.weight", "hyper_connection_mixer.input_mix_weight_down.weight", {256, 8192}, false),
+                gg_f16_tensor(g, "output_hc_up.weight", "hyper_connection_mixer.input_mix_weight_up.weight", {8192, 256}, false)});
+            fprintf(stderr, "  n-gram table (20B, sidecar)\n");
+            gg_write_ple_table(g, part);
+        } else {
+            gg_write_st(part + "/model-globals.safetensors", {
+                gg_f16_tensor(g, g.has("output.weight") ? "output.weight" : "token_embd.weight", "lm_head.weight", {248320, 2048}, false),
+                gg_f16_tensor(g, "token_embd.weight", "model.embed_tokens.weight", {248320, 2048}, false),
+                gg_f16_tensor(g, "output_norm.weight", "model.norm.weight", {2048}, true)});
+        }
         if (mtp) {
             fprintf(stderr, "  MTP head (multi-token prediction)\n");
             double e;
@@ -770,14 +1074,31 @@ static int import_gguf(const std::string& src, std::string out) {
                 gg_f16_tensor(g, "blk.40.nextn.hnorm.weight", "mtp.pre_fc_norm_hidden.weight", {2048}, true)}, e);
             worst = std::max(worst, e);
         }
+        if (q4) {  // the mtp-*.gguf sidecar next to the main file
+            std::string mtp_path;
+            std::error_code mec;
+            for (auto& e : fs::directory_iterator(fs::path(src).parent_path(), mec)) {
+                const std::string fn = e.path().filename().string();
+                if (e.path().extension() == ".gguf" && fn.rfind("mtp-", 0) == 0) { mtp_path = e.path().string(); break; }
+            }
+            if (!mtp_path.empty()) {
+                fprintf(stderr, "  MTP head: %s\n", fs::path(mtp_path).filename().string().c_str());
+                Gguf gm(mtp_path);
+                gg_check_mtp_q4(gm);
+                gg_write_mtp(gm, part);
+            } else {
+                fprintf(stderr, "  no mtp-*.gguf next to the model: importing without multi-token prediction\n");
+            }
+        }
         auto put = [&](const std::string& fn, const std::string& text) {
             FILE* f = fopen((part + "/" + fn).c_str(), "wb");
             if (!f || fwrite(text.data(), 1, text.size(), f) != text.size() || fclose(f)) throw std::runtime_error("cannot write " + fn);
         };
-        put("tokenizer.json", gg_tokenizer_json(g));
+        put("tokenizer.json", gg_tokenizer_json(g, q4));
         if (const Gguf::Kv* ct = g.get("tokenizer.chat_template")) put("chat_template.jinja", ct->str);
-        std::string cfg(GG_CONFIG_JSON), srcname = jesc(fs::path(src).filename().string());
-        cfg.replace(cfg.find("%s"), 2, srcname);
+        std::string srcraw = fs::path(src).filename().string();
+        std::string cfg = q4 ? gg_config_q4(g, srcraw) : std::string(GG_CONFIG_JSON);
+        if (!q4) cfg.replace(cfg.find("%s"), 2, jesc(srcraw));
         put("config.json", cfg);
         fs::rename(part, out);
         fprintf(stderr, "Done in %.0f s (experts: worst relative RMS error of the int4 requantization %.3f).\n%s"
