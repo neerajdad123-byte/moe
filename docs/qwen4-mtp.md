@@ -34,13 +34,14 @@ All runs had `MOEX_FAST=0 MOEX_DEFER=0 MOEX_MTP_DEFER=0`. `hit` = VRAM expert hi
 | int8 no-MTP | long | 41.52 / 41.06 (high) | 87.3% | 40.7 | 6.5–6.7 | 4.7 | — | `E2_int8_long`, `H0_nomtp_long` |
 | MTP container no-MTP | long | 37.67 | 87.3% | 40.7 | 8.8 | 7.0 | — | `E4_mtpno-mtp_long` |
 | MTP per-layer | long | 44.74 | 87.6% | 49.0 | 8.4 | 5.8 | 74.9% | `E4_mtpmtp_long` |
-| MTP round graph | long | 50.98 / 51.00 / 51.36 / 47.23 | 87.4% | 49.8 | 6.3–8.2 | 3.2–3.4 | 75.8% | `E6_*`, `H1_*` |
+| MTP round graph | long | 50.98 / 51.00 / 51.36 / 50.67 / 47.23 | 87.4% | 49.8 | 6.3–8.2 | 3.2–3.4 | 75.8% | `E6_*`, `H1_*`, `FINAL_*` |
 | MTP round graph | short | 46.93 / 50.61 (high) | 81.5% | 73.5 | 5.4–8.0 | 5.4 | 83.3% | `E7_*`, `H2_*` |
 | MTP + q6 all dense | long | 45.74 | 87.6% | 47.2 | 8.7 | 5.3 | 80.2% | `E9b_*` (rejected) |
 | q6 all dense no-MTP | long | 43.18 | 87.5% | 40.1 | 5.8 | — | — | `E3_*` (rejected) |
 | MTP2=0 (one draft) | long | 48.09 | 86.3% | 49.9 | 7.1 | — | 80.3% | `E10_*` (rejected) |
 | MTP2=0.7 | long | 46.50 | 87.6% | 46.9 | 9.0 | — | 80.5% | `E10_*` (rejected) |
 | MTP + n-gram drafts | long | 41.66 | 88.0% | 48.9 | 9.8 | — | 70.2% | `E12_*` (rejected) |
+| 10/12 CPU threads | long | 37.47 / 36.60 | 87.6% | 49.0 | 14.2 / 14.7 | — | 74.9% | `T10`, `T12` (rejected) |
 | 16/20 CPU threads | long | 20.69 / 20.33 | — | 37.3 | 32.4 / 33.3 | 30.6 | — | `L2_*` (rejected) |
 | reserve 128 vs 320 | long | 44.5 vs 44.5 | 88.3% | 37.3 | 6.2 | — | — | `L4_*` (no change) |
 
@@ -68,8 +69,9 @@ All runs had `MOEX_FAST=0 MOEX_DEFER=0 MOEX_MTP_DEFER=0`. `hit` = VRAM expert hi
   the tile exceeded `Q6_SMEM` (96 KB), so `--q6 dn_in` + MTP failed CUDA capture with invalid
   shared memory. It now uses the global-x variant when the tile does not fit, and sets the
   attribute for NT=1/2.
-- **More CPU threads.** 16 or 20 threads collapse to 32 ms/token; 8 (the engine's default cap)
-  is the P-core sweet spot on this CPU.
+- **More CPU threads.** 10/12/16/20 threads give 14.2/14.7/32.4/33.3 ms of CPU time per token
+  (37/37/21/20 tok/s); 8 (the engine's default cap) is the P-core sweet spot on this CPU. The
+  extra threads contend, they do not add bandwidth.
 - **Smaller VRAM reserve** (320 -> 128 MB): +72 slots, no speed change (44.5 vs 44.5).
 - **n-gram drafts**: 70.2% acceptance, 2.30 tokens/round, slower than the MTP head here.
 - **MTP2 0 / 0.7**: 48.1 / 46.5 vs 51.0 at the default 0.5.
