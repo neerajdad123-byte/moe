@@ -3,18 +3,17 @@
   <text x="24" y="32" font-size="18" font-weight="600" fill="#1b1b1b">Qwen4-35B-A3B on RTX 4050 6 GB — MTP chain sweep (strict, loaded desktop)</text>
   <text x="24" y="52" font-size="12" fill="#666">Round graph fixed for T&gt;3 (the 32-pair mask overflow). Target layers dominate; longer chains lose.</text>
 
-  <g transform="translate(40,90)">
-    <text x="0" y="0" font-size="12" fill="#666">decode tok/s</text>
-    <!-- bars: 46.7, 43.1, 38.1 at scale 4.0 px/tok -->
-    <rect x="30"  y="20" width="70" height="187" fill="#2f6fd0"/>
-    <rect x="130" y="20" width="70" height="172" fill="#5b8fd9"/>
-    <rect x="230" y="20" width="70" height="152" fill="#93b3e3"/>
-    <text x="65"  y="16" font-size="13" text-anchor="middle" fill="#1b1b1b">46.7</text>
-    <text x="165" y="16" font-size="13" text-anchor="middle" fill="#1b1b1b">43.1</text>
-    <text x="265" y="16" font-size="13" text-anchor="middle" fill="#1b1b1b">38.1</text>
-    <text x="65"  y="226" font-size="12" text-anchor="middle" fill="#444">chain 2</text>
-    <text x="165" y="226" font-size="12" text-anchor="middle" fill="#444">chain 4</text>
-    <text x="265" y="226" font-size="12" text-anchor="middle" fill="#444">chain 8</text>
+  <g transform="translate(30,90)">
+    <text x="0" y="0" font-size="12" fill="#666">decode tok/s (top-k byte cut; chain 2)</text>
+    <rect x="20"  y="20" width="60" height="187" fill="#2f6fd0"/>
+    <rect x="100" y="20" width="60" height="241" fill="#2a9d6a"/>
+    <rect x="180" y="20" width="60" height="226" fill="#d08a2f"/>
+    <text x="50"  y="16" font-size="13" text-anchor="middle" fill="#1b1b1b">46.7 top8</text>
+    <text x="130" y="16" font-size="13" text-anchor="middle" fill="#1b1b1b">60.3 top4</text>
+    <text x="210" y="16" font-size="13" text-anchor="middle" fill="#1b1b1b">56.6 q4</text>
+    <text x="50"  y="226" font-size="12" text-anchor="middle" fill="#444">int8</text>
+    <text x="130" y="226" font-size="12" text-anchor="middle" fill="#444">int8</text>
+    <text x="210" y="226" font-size="12" text-anchor="middle" fill="#444">int4</text>
   </g>
 
   <g transform="translate(410,90)">

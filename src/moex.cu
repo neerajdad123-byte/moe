@@ -57,7 +57,10 @@ static void copy_nt(uint8_t* d, const void* s, size_t n) {
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 // Qwen3.6-35B-A3B geometry (checked against the container shapes at load).
-constexpr int D = 2048, NL = 40, E = 256, TOPK = 8, SI = 512, V = 248320;
+#ifndef MOEX_TOPK
+#define MOEX_TOPK 8
+#endif
+constexpr int D = 2048, NL = 40, E = 256, TOPK = MOEX_TOPK, SI = 512, V = 248320;
 constexpr int AH = 16, AKV = 2, ROT = 64, ASPLIT = 32;  // attention; ASPLIT: decode attention splits per kv head (test_kernels K7G)
 constexpr int DC = 8192, DVH = 32, DKH = 16, CONVK = 4;  // DeltaNet
 constexpr float EPS = 1e-6f, THETA = 1e7f;

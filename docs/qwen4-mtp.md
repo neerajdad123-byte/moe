@@ -157,6 +157,26 @@ the 4050: ~80 tok/s with DFlash2 alone, ~95–100 with the multi-row int4 dense 
 still pending). The 100 on this 6 GB laptop is at the edge; a 12–16 GB card or 2.5–3-bit QAT
 weights is the comfortable path.
 
+## Top-k and int4 dense (very-lossy byte cut) — 2026-12-09
+
+`MOEX_TOPK` is now a build define (`-DMOEX_TOPK=4`; default 8). Measured, strict, chain 2,
+loaded desktop:
+
+| config | tok/s | tokens/round | layers ms/round | CPU misses |
+|---|---|---|---|---|
+| top-8, int8 dense | 46.7 | 2.41 | 44.5 | 8.0 ms |
+| **top-4, int8 dense** | **60.3** | 2.45 | **33.9** | 4.3 ms |
+| top-4, int4 dense | 56.6 | 2.26 | 33.5 | 6.1 ms |
+
+- Top-4 is a real **+29%** (fewer expert misses + layer time); quality degrades: the output is
+  still coherent capitals prose but with factual errors ("former yugoslavia").
+- **The int4 dense adds nothing**: layers 33.9 → 33.5; acceptance 2.45 → 2.26; net -6%. The 40
+  layers at T=3 cost ~34 ms, of which dense bytes are only ~10 ms; attention/DeltaNet/launch and
+  the CPU path are the rest. The multi-row int4 kernel works; the dense is not the wall.
+- Consequence: 100 tok/s cannot come from further quantization. With the top-4 layer time
+  (~34 ms at T=3, ~45 ms at T=5), it needs **more tokens per round**: the DFlash2 block's 5.5
+  verified tokens/round at T=5 gives ~5.5 / 0.050 s ≈ **110 tok/s** — the port is the 100 path.
+
 ## Next
 
 - **Port the DFlash2 drafter** (the model, the taps, the block, the selector, the n=4 verify).

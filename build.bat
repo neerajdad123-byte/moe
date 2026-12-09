@@ -6,7 +6,8 @@ setlocal
 cd /d "%~dp0"
 if not exist build mkdir build
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" > build\vcvars.log 2>&1
-set NV=nvcc -std=c++20 -O3 -lineinfo -Xcompiler "/EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /arch:AVX2"
+if not defined MOEX_TOPK set MOEX_TOPK=8
+set NV=nvcc -std=c++20 -O3 -lineinfo -DMOEX_TOPK=%MOEX_TOPK% -Xcompiler "/EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /arch:AVX2"
 rem the manifest makes UTF-8 the process code page (paths and user names outside the system code page)
 set MANI=-Xlinker /MANIFEST:EMBED -Xlinker /MANIFESTINPUT:src\moex.manifest
 set FAT=-gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 ^
@@ -15,7 +16,7 @@ set FAT=-gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 
 if "%1"=="cuda12" (
   if not exist build\cuda12 mkdir build\cuda12
   rem CUDA 12.8 predates this Visual Studio: its version check is too strict, the code builds fine
-  "%CUDA_PATH_V12_8%\bin\nvcc" -std=c++20 -O3 -lineinfo -allow-unsupported-compiler -Xcompiler "/EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /arch:AVX2" %FAT% %MANI% src\moex.cu -o build\cuda12\moex.exe || exit /b 1
+  "%CUDA_PATH_V12_8%\bin\nvcc" -std=c++20 -O3 -lineinfo -allow-unsupported-compiler -DMOEX_TOPK=%MOEX_TOPK% -Xcompiler "/EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /arch:AVX2" %FAT% %MANI% src\moex.cu -o build\cuda12\moex.exe || exit /b 1
   exit /b 0
 )
 if "%1"=="dev" set FAT=-arch=native
