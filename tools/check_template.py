@@ -15,6 +15,7 @@ Hugging Face. The tokenizer is QWEN36_MODEL's.
 import json, os, subprocess, sys, urllib.request
 EXE = ".exe" if os.name == "nt" else ""  # Linux: build/test_x (a .exe there would be the Windows one, via WSL)
 import jinja2
+import jinja2.ext
 from tokenizers import Tokenizer
 
 OFFLINE = "--offline" in sys.argv
@@ -30,7 +31,20 @@ print("template:", TPL_FILE if os.path.exists(TPL_FILE) else "Qwen/Qwen3.6-35B-A
 tok = Tokenizer.from_file(os.path.join(MODEL, "tokenizer.json"))
 
 def raise_exception(m): raise ValueError(m)
-env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+
+
+class GenerationExtension(jinja2.ext.Extension):
+    """HF's {% generation %}/{% endgeneration %}: tags assistant spans for token masks; it changes no text.
+    Render the block body as-is, so a plain Jinja environment compares the same prompt text."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)  # the tag name
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+
+env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True,
+                         extensions=["jinja2.ext.loopcontrols", GenerationExtension])
 env.filters["tojson"] = lambda x, **k: json.dumps(x, ensure_ascii=False)  # transformers' tojson
 env.globals["raise_exception"] = raise_exception
 template = env.from_string(TPL)
