@@ -156,6 +156,12 @@ Three measured changes to the MTP round, all token-identical where the math is u
 Best config measured: **65.5 tok/s**, 2.35 tokens/round, 78.5% acceptance, layers 29.4 ms + lm_head 2.8 + MTP 3.4.
 `MOEX_MTP_DEFER=1 MOEX_CPU_THREADS=6`, top-4 build with the round graph.
 
+Expert-cache sizing under deferral (tested, negative): with the CPU pairs deferred it looked plausible to shrink
+the cache and let the (overlapped) CPU take more experts. It is worse - 1085 slots 50.2 tok/s, 1381 slots 50.9, vs
+1676 slots ~65 - because the deferred work still runs on the host thread that services the next layer, so more
+misses stall the host (round tail 20.5 / 18.0 ms vs 7.8). `MOEX_EXTRA_MB=+512` (1971 slots, free 0) collapsed to
+9.7 tok/s in this run (VRAM oversubscribed); leave the cache sizing alone.
+
 ### Where the round's time goes (nsys, graph node tracing; corrected)
 
 Profiling with `--cuda-graph-trace=node` gives ~1,700 kernels per round. The classes, per round:
