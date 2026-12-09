@@ -7,14 +7,20 @@ dense, int6 `dn_out`/`lm_head`/`sh_d`), 6.14 GB VRAM total, 18.6 GB of experts l
 Prompt for the numbers below: the first 256 tokens of `models/q4_256.ids` (English capitals
 list), greedy, `--ctx 2048`. "tok/s" is decode only; TTFT is reported separately.
 
+**Measurement caveat:** every number here was taken on a desktop with a video player and many
+browser tabs running. The run-to-run spread is large (the same config gave 39–58 tok/s), so
+these values are indicative comparisons, not best-case or maximum numbers. Close the other
+GPU/CPU apps and re-measure on a quiet machine before setting expectations.
+
 ## TL;DR
 
 | config | tok/s | notes |
 |---|---|---|
 | no-MTP, **strict lossless** (`MOEX_FAST=0`) | **41.1** | 6.5 ms CPU misses, GPU idle 4.6 ms/tok |
 | MTP, per-layer round | 44.7 | +8% |
-| **MTP + q4 whole-round graph + high priority** | **51.0–51.4** | median of 3 runs; 75.8% acceptance, 2.40 tokens/round |
+| **MTP + q4 whole-round graph + high priority** | **51.0–51.4** (loaded) / **55.7–58.2** (quiet) | 75.8% acceptance, 2.40 tokens/round |
 | MTP + round graph, short 5-token prompt | 50.6 | 83.3% acceptance, 2.55 tokens/round |
+| Chunked q4 prefill, 256-token prompt | 1.07–1.34 s TTFT (190–238 tok/s prefill) | was 6.30–6.88 s; decode after 39–58, load-dependent |
 
 MTP + the round graph is **+24% over the strict-lossless baseline**. The round graph output
 is bit-identical to the per-layer MTP output (token-for-token diff empty).
@@ -88,16 +94,30 @@ Roofline: about 2.64 GB of VRAM traffic per strict token (lm_head 0.41, DeltaNet
 so 41 tok/s is ~58% of the raw bandwidth ceiling; the round graph is what recovers most of
 the rest.
 
-## Next (not done)
+## Chunked q4 prefill (done)
 
-- **Chunked q4 prefill.** TTFT for 256 prompt tokens is 6.3–6.9 s because q4 still runs the
-  prompt one token at a time (`step`), plus one MTP-layer row per prompt token. The T-row
-  `pre_layer_q4` and `chunk_layer` paths exist; the work is the CH-sized PLE staging and
-  re-enabling the arena prefill carve for q4. Expected ~1 s TTFT at the Qwen3.6 prefill rate.
+Qwen4 now uses the Qwen3.6 chunked streaming prefill. Its extra T-row HC/PLE (and, with MTP, MTP
+layer input) scratch is carved into the arena's borrowed prefill slots (`QCH=512`), so the
+decode expert cache is unchanged. The MTP layer runs over each chunk, which fills its prompt KV
+rows and makes the first draft.
+
+| prompt | prefill | TTFT | note |
+|---|---|---|---|
+| 256 tokens, no-MTP | 192 tok/s | 1.33 s | was 6.30 s |
+| 256 tokens, MTP | 191–238 tok/s | 1.07–1.34 s | was 6.88 s |
+
+Decode after the chunked prefill: 39–58 tok/s across runs, driven by background load. The
+chunked path streams experts for the GEMM without admitting them to the cache, so the first
+decode tokens refill it; the quiet repeats reached 55.7/58.2 tok/s (83.7% hit, 2.6 ms CPU),
+the loaded ones 39–46. The continuation matched the per-token prefill in the tested case.
+
+## Next
+
+- **Warm the expert cache after a chunked prefill** (admit the prompt's most-used experts into
+  the freed prefill slots) so the first decode tokens are not cold.
+- **Re-measure on a quiet machine.** The video/tabs load moves the same config by 5–30%.
 - **A Qwen4 draft rank.** `DRAFT_RANK` is Qwen3.6's vocabulary ranking; regenerate it for the
   248k Qwen4 vocabulary (draft-only, zero quality risk).
-- **Free display VRAM.** The ~1 GB the display holds in hybrid mode is ~550 expert slots.
-  Closing video/browser windows during a benchmark is worth more than any remaining tuning.
 - **CPU affinity** to the P-cores (8 logical) if Windows still schedules the pool on E-cores.
 
 ## Reproduce

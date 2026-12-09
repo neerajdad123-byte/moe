@@ -1011,10 +1011,9 @@ struct Engine {
         CK(cudaMalloc(&ridx, TOPK * 4)); CK(cudaMalloc(&ams, ARGMAX_BLOCKS * 4));
         CK(cudaMalloc(&slots_d, TOPK * sizeof(void*)));
         apart = falloc(VT * AH * ASPLIT * (AHD + 2));  // decode, or the MTP round's rows
-        if (!q4) alloc_prefill();
-        else if (has_mtp) alloc_q4_round();
+        alloc_prefill();
         if (has_mtp) {
-            CK(cudaMalloc(&vbuf, carve_prefill(nullptr, VT)));
+            CK(cudaMalloc(&vbuf, carve_prefill(nullptr, VT, false)));
             mtp_cat = falloc((size_t)CH * 2 * D); lg2 = falloc((size_t)VT * V); dlog = falloc(V);
             build_draft_head();
             snap_rows = ngram.nmin ? dlen.kmax : mtp2 > 0 ? 2 : 1;
@@ -1044,7 +1043,7 @@ struct Engine {
         if (!getenv("MOEX_CUDA_FREE")) fr = std::max(fr, std::min(nvml_free(), tot));  // MOEX_CUDA_FREE=1: CUDA's count (smaller cache)
         const size_t reserve = (getenv("MOEX_RESERVE_MB") ? atoi(getenv("MOEX_RESERVE_MB")) : 320) * (1ull << 20);  // env: testing smaller caches
         nslots = (int)((fr - std::min(fr, reserve) + (getenv("MOEX_EXTRA_MB") ? atoll(getenv("MOEX_EXTRA_MB")) << 20 : 0)) / EXPERT_BYTES);  // PROBE
-        const size_t pfb = q4 ? 0 : carve_prefill(nullptr);
+        const size_t pfb = q4 ? carve_prefill(nullptr, QCH, true, true) : carve_prefill(nullptr);
         nslots = std::min(nslots, NKEY + (int)((pfb + EXPERT_BYTES - 1) / EXPERT_BYTES));  // big GPUs: every expert fits
         nres = (int)((pfb + EXPERT_BYTES - 1) / EXPERT_BYTES);
         if (nslots < 3 * nres) { nring = 2; nres = (int)((pfb + EXPERT_BYTES - 1) / EXPERT_BYTES); }  // small GPUs
@@ -1437,6 +1436,7 @@ struct Engine {
 #define MOEX_CH 2048
 #endif
     static constexpr int CH = MOEX_CH;  // prompt tokens per prefill chunk (-DMOEX_CH=N; 2048 measured best: ~24% faster prompts than 1024, 4096 slower)
+    static constexpr int QCH = 512;    // Qwen4's chunk: its extra T-row HC/PLE/MTP scratch lives in the arena's prefill slots
     float *Xc, *hc, *tmpc, *moec, *qkvc, *bigc, *convc, *oc, *qoc, *agc, *lgc, *rwc, *actp, *ypair, *shgu, *sha, *shs, *shl;
     int* ridxc;
     float *rows_h, *rows_d, *rwc_h, *rwc_d, *ycpu_h, *ycpu_d;  // mapped host memory (zero-copy)
@@ -1519,7 +1519,7 @@ struct Engine {
     // ~90 slots and decode 54 -> 52 tok/s). base == nullptr only measures.
     int nres = 0;
     static constexpr int VT = 9;  // rows of the MTP round's scratch: the token + up to 8 drafts
-    size_t carve_prefill(uint8_t* base, int ch = CH) {
+    size_t carve_prefill(uint8_t* base, int ch = CH, bool stage = true, bool q4ch = false) {
         const int LQ = AH * 2 * AHD + 2 * AKV * AHD, LB = DC + DVH * DNV + 2 * DVH;
         size_t off = 0;
         auto f = [&](float*& p, size_t n) { if (base) p = (float*)(base + off); off += (n * 4 + 255) & ~(size_t)255; };
@@ -1529,9 +1529,17 @@ struct Engine {
         f(actp, (size_t)ch * TOPK * EI); f(ypair, (size_t)ch * TOPK * D);
         f(shgu, (size_t)ch * 2 * SI); f(sha, (size_t)ch * SI); f(shs, (size_t)ch * D); f(shl, ch);
         float* ri; f(ri, (size_t)ch * TOPK); if (base) ridxc = (int*)ri;
-        if (ch != CH) return off;  // the MTP round streams nothing
-        if (base) stage_p = base + off;
-        return off + (size_t)nring * SB * EXPERT_BYTES;
+        if (stage) { if (base) stage_p = base + off; off += (size_t)nring * SB * EXPERT_BYTES; }
+        if (q4ch) {  // Qwen4's T-row HC/PLE (and, with MTP, the MTP layer's input) for this chunk
+            auto fq = [&](float*& p, size_t n) { if (base) p = (float*)(base + off); off += (n * 4 + 255) & ~(size_t)255; };
+            fq(Hc, (size_t)ch * HCG * D); fq(HNc, (size_t)ch * HCG * D); fq(hupc, (size_t)ch * HCG * D);
+            fq(hmixc, (size_t)ch * D); fq(hdi_c, (size_t)ch * (256 + HCG)); fq(hdnc, (size_t)ch * 256);
+            fq(hinjc_a, (size_t)ch * HCG); fq(hinjc_f, (size_t)ch * HCG);
+            fq(ple_emb_c, (size_t)ch * D); fq(ple_keyc, (size_t)ch * HCG * D); fq(ple_valc, (size_t)ch * D);
+            fq(ple_gatec, (size_t)ch * HCG); fq(ple_gnc, (size_t)ch * HCG * D); fq(ple_convc, (size_t)ch * HCG * D);
+            if (has_mtp) { fq(Hm, (size_t)ch * HCG * D); fq(mtp_cat4, (size_t)ch * HCG * 2 * D); }
+        }
+        return off;
     }
     void claim_prefill_slots() {
         while (true) {  // no admission copy may still be on its way into these slots
@@ -1567,42 +1575,66 @@ struct Engine {
             CK(cudaEventRecord(ev_hfree[i], cpp));
         }
     }
-    // Qwen4's MTP round streams nothing: the same mapped host/device scratch, sized for VT rows instead of a prompt chunk.
-    void alloc_q4_round() {
-        mapped_alloc(&rows_h, &rows_d, (size_t)VT * D); mapped_alloc(&rwc_h, &rwc_d, (size_t)VT * TOPK);
-        mapped_alloc(&ycpu_h, &ycpu_d, (size_t)VT * D); mapped_alloc(&ridxc_h, &ridxc_d, (size_t)VT * TOPK);
-        mapped_alloc(&items_h, &items_d, (size_t)E); mapped_alloc(&predi_h, &predi_d, (size_t)VT * TOPK);
-        mapped_alloc(&pairs_h, &pairs_d, (size_t)VT * TOPK);
-        ypair_cpu.resize((size_t)VT * TOPK * D);
-    }
-
     // Runs prompt tokens ids[0..n) at positions pos0.. and returns the greedy next token (logits[] filled).
     // Same math as step() except dense projections (fp16 activations on tensor cores) and summation order.
     // follow >= 0 (local, prompt checkpoints): the prompt goes on with token `follow` (the caller reads it next), so no
     // token is picked (returns -1) and the MTP layer's last row gets the real next token; checkpoints are saved at chunk
     // ends every ckpt_every positions either way.
     int prefill(const int* ids, int n, int pos0, int follow = -1) {
-        // Qwen4 first light: the prompt runs through the (correct) per-token path; the chunked streaming prefill comes later.
+        // Qwen4: the same chunked streaming prefill as Qwen3.6, with the T-row HC/PLE path and the MTP layer's prompt
+        // KV rows over each chunk. Its scratch is carved in the arena's prefill slots (decode cache untouched).
         if (q4) {
             if (pos0 == 0) {
                 ple_hist.clear();
                 CK(cudaMemsetAsync(ple_state, 0, (size_t)HCG * D * 9 * sizeof(float), cs));
             }
             gate.reset();
-            if (has_mtp) { carve_prefill(vbuf, VT); Hcur = Hc; }  // the MTP layer's scratch for the prompt's KV rows
-            int next = -1;
+            float *sHc = Hc, *sHNc = HNc, *shmix = hmixc, *shdi = hdi_c, *shdn = hdnc, *shup = hupc, *shia = hinjc_a,
+                  *shif = hinjc_f, *spe = ple_emb_c, *spk = ple_keyc, *spv = ple_valc, *spg = ple_gatec, *spn = ple_gnc,
+                  *spc = ple_convc, *sHm = Hm, *smc = mtp_cat4, *sHcur = Hcur;
+            claim_prefill_slots();
+            carve_prefill(arena + (size_t)(nslots - nres) * EXPERT_BYTES, QCH, true, true);
+            Hcur = Hc;
+            cpool.spin = true;
+            st_copied = st_freed = 0; main_b = 0; st_stop = false; st_wait = st_memcpy = st_dma = 0;
+            std::fill(st_rows, st_rows + 6, 0LL);
+            streamer = std::thread([this] { streamer_main(); });
+            const double pt0 = now();
             double pt[5] = {};
-            for (int t = 0; t < n; t++) {  // fill the MTP layer's KV for prompt positions (row t uses the hidden at t-1)
-                if (has_mtp && t >= 1) mtp_layer_q4(mtp_hsrc, ids[t], pos0 + t, pt);
-                next = step(ids[t], pos0 + t, t == n - 1 && follow < 0);
-                if (has_mtp) CK(cudaMemcpyAsync(mtp_hsrc, H, (size_t)HCG * D * 4, cudaMemcpyDeviceToDevice, cs));
-                const int pe = pos0 + t + 1;
-                if (ckpt_max > 0 && ckpt_every > 0 && t + 1 < n && pe / ckpt_every != (pe - 1) / ckpt_every) ckpt_save(pe);
+            int next = -1;
+            for (int c0 = 0; c0 < n; c0 += QCH) {
+                const int T = std::min(QCH, n - c0);
+                tokens += T;
+                for (int t = 0; t < T; t++) note(ids[c0 + t]);
+                for (int t = 0; t < T; t++)
+                    for (int i = 0; i < D; i++) rows_h[(size_t)t * D + i] = __half2float(embed[(size_t)ids[c0 + t] * D + i]);
+                if (!getenv("MOEX_Q4_NOPLE"))
+                    for (int t = 0; t < T; t++) ple_prepare(ids[c0 + t], t);  // layer 1 consumes these rows
+                seed_hc(Hc, rows_d, T, HCG, D, cs);
+                set_int_k<<<1, 1, 0, cs>>>(pos_d, pos0 + c0);
+                for (int l = 0; l < NL; l++) chunk_layer(l, T, pt, false);
+                const bool last = c0 + T == n;
+                if (last && follow < 0) {
+                    hc_final(Hc + (size_t)(T - 1) * HCG * D, h);
+                    gemv(lm_head, h, logits, D, V, cs);
+                    next = pick_token();
+                }
+                if (has_mtp) {  // the MTP layer's rows for this chunk: prompt KV, and the first draft from the last chunk
+                    const int last_tok = !last ? ids[c0 + T] : (follow >= 0 ? follow : next);
+                    draft = mtp_forward_q4(ids + c0 + 1, T, last_tok, pos0 + c0 + 1, pt, false);
+                    if (last && follow < 0) choose_draft(draft, next);
+                }
+                const int pe = pos0 + c0 + T;
+                if (ckpt_max > 0 && ckpt_every > 0 && c0 + T < n && pe / ckpt_every != (pos0 + c0) / ckpt_every) ckpt_save(pe);
             }
-            if (has_mtp && n > 0) {  // the MTP layer's last row is the first token after the prompt; it makes the first draft
-                draft = mtp_forward_q4(nullptr, 1, follow >= 0 ? follow : next, pos0 + n, pt, false, nullptr, mtp_hsrc);
-                if (follow < 0) choose_draft(draft, next);
-            }
+            { std::lock_guard<std::mutex> g(st_mu); st_stop = true; }
+            streamer.join();
+            release_prefill_slots();
+            cpool.spin = false;
+            Hc = sHc; HNc = sHNc; hmixc = shmix; hdi_c = shdi; hdnc = shdn; hupc = shup; hinjc_a = shia; hinjc_f = shif;
+            ple_emb_c = spe; ple_keyc = spk; ple_valc = spv; ple_gatec = spg; ple_gnc = spn; ple_convc = spc;
+            Hm = sHm; mtp_cat4 = smc; Hcur = sHcur;
+            if (!quiet) fprintf(stderr, "[prefill] %d tok in %.2f s = %.1f tok/s (Qwen4 chunk %d)\n", n, now() - pt0, n / (now() - pt0), QCH);
             return follow >= 0 ? follow : next;
         }
         const int LQ = AH * 2 * AHD + 2 * AKV * AHD, LB = DC + DVH * DNV + 2 * DVH;
@@ -2058,26 +2090,6 @@ struct Engine {
         if (conf) { double s = 0; for (int i = 0; i < ARGMAX_BLOCKS; i++) s += sexp_h[i]; *conf = 1.0 / s; }
         return draft_map.empty() ? ids_h[0] : draft_map[ids_h[0]];
     }
-    // One MTP-layer row: token at pos, the main model's 4-stream hidden at pos-1. Fills the MTP layer's KV row for
-    // prompt positions (the draft itself is not needed there).
-    void mtp_layer_q4(float* hsrc, int tok, int pos, double* pt) {
-        for (int i = 0; i < D; i++) rows_h[i] = __half2float(embed[(size_t)tok * D + i]);
-        copy_k<<<(D + 255) / 256, 256, 0, cs>>>(tmpc, rows_d, D);
-        rmsnorm(tmpc, nullptr, mtp_ne, Xc, D, EPS, 1, cs);
-        rmsnorm(hsrc, nullptr, mtp_nh, HNc, HCG * D, EPS, 1, cs);
-        for (int s = 0; s < HCG; s++) {
-            CK(cudaMemcpy2DAsync(mtp_cat4 + (size_t)s * 2 * D, (size_t)HCG * 2 * D * 4, Xc, (size_t)D * 4,
-                                 (size_t)D * 4, 1, cudaMemcpyDeviceToDevice, cs));
-            CK(cudaMemcpy2DAsync(mtp_cat4 + (size_t)s * 2 * D + D, (size_t)HCG * 2 * D * 4, HNc + (size_t)s * D,
-                                 (size_t)HCG * D * 4, (size_t)D * 4, 1, cudaMemcpyDeviceToDevice, cs));
-        }
-        gemm(mtp_fc, mtp_cat4, Hm, HCG, 2 * D, D, cs);
-        set_int_k<<<1, 1, 0, cs>>>(pos_d, pos);
-        float* prev = Hcur;
-        Hcur = Hm;
-        chunk_layer(NL, 1, pt, false);
-        Hcur = prev;
-    }
     // MOEX_MTP2=theta (default 0.5, 0 = off; greedy): a second draft per round by running the MTP layer once more on the
     // first draft (fed its own output state); proposed only when the head gives it probability >= theta, verified as a
     // 3-row round. Teacher-forced checks with 2 drafts (and forced rollbacks to rows 0 / 1) match 1-draft KL (PLAN.md).
@@ -2324,7 +2336,7 @@ struct Engine {
         vcaptured = false;
         mtp_rounds++;
         nvtxRangePushA("mtp round");
-        carve_prefill(vbuf, VT);
+        carve_prefill(vbuf, VT, false);
         for (int t = 0; t < T; t++) {
             const int tok = t ? drafts[t - 1] : y;
             for (int i = 0; i < D; i++) rows_h[(size_t)t * D + i] = __half2float(embed[(size_t)tok * D + i]);
