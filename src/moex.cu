@@ -1016,7 +1016,7 @@ struct Engine {
             CK(cudaMalloc(&vbuf, carve_prefill(nullptr, VT, false)));
             mtp_cat = falloc((size_t)CH * 2 * D); lg2 = falloc((size_t)VT * V); dlog = falloc(V);
             build_draft_head();
-            snap_rows = ngram.nmin ? dlen.kmax : mtp2 > 0 ? 2 : 1;
+            snap_rows = ngram.nmin ? dlen.kmax : mtp2 > 0 ? std::max(2, mtp_chain) : 1;
             CK(cudaHostAlloc((void**)&sexp_h, ARGMAX_BLOCKS * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void**)&sexp_hd, sexp_h, 0));
             snap = falloc(NDN * DNS); rsnap = falloc((size_t)snap_rows * RSTRIDE);
             if (snap_rows > 1) {  // replay inputs for rows 1 .. kmax - 1 (~1 MB per draft row)
@@ -2094,6 +2094,8 @@ struct Engine {
     // first draft (fed its own output state); proposed only when the head gives it probability >= theta, verified as a
     // 3-row round. Teacher-forced checks with 2 drafts (and forced rollbacks to rows 0 / 1) match 1-draft KL (PLAN.md).
     const double mtp2 = getenv("MOEX_MTP2") ? atof(getenv("MOEX_MTP2")) : 0.5;
+    // MOEX_MTP_CHAIN=N: chain N drafts from the MTP head's own output state (all verified, so still exact).
+    const int mtp_chain = std::clamp(getenv("MOEX_MTP_CHAIN") ? atoi(getenv("MOEX_MTP_CHAIN")) : (mtp2 > 0 ? 2 : 1), 1, VT - 1);
     // The MTP draft head scores draft_v vocabulary rows (default 32768; MOEX_DRAFT_VOCAB=N, V = the full lm_head): the
     // ids the model generates most (src/draft_rank.h, or MOEX_DRAFT_RANK=file from tools/draft_rank.py), then the rest
     // in id order, gathered from lm_head at load (54 MB). Exact: the full lm_head verifies. Measured: draft layer
@@ -2178,6 +2180,7 @@ struct Engine {
     static int stall_ms() { static const int v = stall_env() && strchr(stall_env(), ':') ? atoi(strchr(stall_env(), ':') + 1) : 0; return v; }
     static int stall_every() { static const int v = stall_env() && strrchr(stall_env(), ':') != strchr(stall_env(), ':') ? std::max(1, atoi(strrchr(stall_env(), ':') + 1)) : 1; return v; }
     bool round_layers(int T, double* pt) {  // false: the round graph didn't run (the caller runs the per-layer path)
+        if (T > 3) return false;  // T>3 hits a CUDA misaligned address in this graph (2026-12-09); per-layer is correct
         rows_T = T;
         if (!r_items) {
             CK(cudaMalloc(&r_items, VT * TOPK * sizeof(PairItem))); CK(cudaMalloc(&r_pairs, VT * TOPK * sizeof(Pair)));
@@ -2328,7 +2331,7 @@ struct Engine {
     std::vector<int> mtp_round(int y, int p) {
         if (drafts.empty()) set_drafts({draft});
         // snap holds kmax rows; the KV cache ends at ctx
-        const int K = std::max(0, std::min({(int)drafts.size(), ngram.nmin ? dlen.kmax : mtp2 > 0 ? 2 : 1, ctx - 1 - p})), T = K + 1;
+        const int K = std::max(0, std::min({(int)drafts.size(), ngram.nmin ? dlen.kmax : mtp_chain, ctx - 1 - p})), T = K + 1;
         drafts.resize(K); dqs.resize(K);
         double pt[5] = {}, t0 = now();
         const double tr = t0;
@@ -2388,18 +2391,25 @@ struct Engine {
         const std::vector<int> kept(drafts.begin(), drafts.begin() + a);
         choose_draft(q4 ? mtp_forward_q4(kept.data(), a + 1, out.back(), p + 1, pt, true)
                         : mtp_forward(kept.data(), a + 1, out.back(), p + 1, pt, true), out.back());
-        if (mtp2 > 0 && !ng_draft && samp.temp <= 0.f && p + a + 3 < ctx) {  // chained draft from row a's MTP output state
-            double c = 0;
-            int d2;
-            if (q4) {  // the chained input is the MTP block's 4-stream output for row a (before its head mixer)
+        if (mtp2 > 0 && !ng_draft && samp.temp <= 0.f && mtp_chain > 1) {  // chain the head's own output state
+            if (q4)  // the chained input is the MTP block's 4-stream output for row a (before its head mixer)
                 CK(cudaMemcpyAsync(mtp_hsrc, Hm + (size_t)a * HCG * D, (size_t)HCG * D * 4, cudaMemcpyDeviceToDevice, cs));
-                d2 = mtp_forward_q4(nullptr, 1, draft, p + a + 2, pt, true, &c, mtp_hsrc);
-            } else {
+            else
                 CK(cudaMemcpyAsync(Xc, Xc + (size_t)a * D, D * 4, cudaMemcpyDeviceToDevice, cs));
-                d2 = mtp_forward(nullptr, 1, draft, p + a + 2, pt, true, &c);
+            int cur = draft;
+            for (int i = 1; i < mtp_chain && p + a + 1 + i < ctx; i++) {
+                double c = 0;
+                int nxt;
+                if (q4) {
+                    nxt = mtp_forward_q4(nullptr, 1, cur, p + a + 1 + i, pt, true, &c, mtp_hsrc);
+                    CK(cudaMemcpyAsync(mtp_hsrc, Hm, (size_t)HCG * D * 4, cudaMemcpyDeviceToDevice, cs));
+                } else nxt = mtp_forward(nullptr, 1, cur, p + a + 1 + i, pt, true, &c);
+                m2_tried++;
+                if (c < mtp2) break;
+                drafts.push_back(nxt); dqs.push_back({{nxt, 1.0}});
+                m2_used++;
+                cur = nxt;
             }
-            m2_tried++;
-            if (c >= mtp2) { drafts = {draft, d2}; dqs = {{{draft, 1.0}}, {{d2, 1.0}}}; m2_used++; }
         }
         mt[3] += now() - t0;
         if (!q4) carve_prefill(arena + (size_t)(nslots - nres) * EXPERT_BYTES);
@@ -2996,7 +3006,7 @@ int main(int argc, char** argv) {
         std::vector<std::vector<float>> pend; std::vector<int> pend_id;
         int pend_pos = -1;
         // teacher-forced drafts per round: 1 (the head's slot), or MOEX_NGRAM_MAX with MOEX_NGRAM set (multi-token rounds)
-        const int KCHK = eng.ngram.nmin ? eng.dlen.kmax : eng.mtp2 > 0 ? 2 : 1;  // MOEX_MTP2: 3-row rounds
+        const int KCHK = eng.ngram.nmin ? eng.dlen.kmax : eng.mtp_chain;  // MOEX_MTP2/MOEX_MTP_CHAIN
         // MOEX_CHECK_DUMP=1: write this run's logits as the reference files (with --f16: a reference for new prompts)
         const bool dump = getenv("MOEX_CHECK_DUMP") != nullptr;
         for (;; pos++) {
