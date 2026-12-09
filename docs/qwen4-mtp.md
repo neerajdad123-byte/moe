@@ -144,8 +144,12 @@ Three measured changes to the MTP round, all token-identical where the math is u
 
 1. **MOEX_MTP_DEFER=1** (defer every pair at router rank >= 1, i.e. 75% of the CPU pairs, one layer): the CPU-miss
    path leaves the critical path. Measured back to back, 192 tokens, loaded desktop: 62.7 / 62.1 tok/s vs
-   56.4 / 49.6 exact (layers 31.4-31.7 vs 36.3-41.8 ms) at the same 76-78% acceptance. Coherent, correct text over
-   256 tokens; KL is not measured (the deferral is the engine's known approximate path). Deferring *every* rank
+   56.4 / 49.6 exact (layers 31.4-31.7 vs 36.3-41.8 ms) at the same 76-78% acceptance. Fidelity measured: on two prompts the
+   deferred stream diverges from the exact greedy stream at token 22 and token 5, with 75.8% and 79% of tokens
+   different (128- and 24-token runs). Both continuations stay coherent and factual ("Spain is Madrid" vs "the
+   United States is Washington, D.C."), but this is a different trajectory, not a bitwise-equivalent speedup; with no
+   Qwen4 golden logits available here its KL is unmeasured. Use it where output fidelity matters less; the strict
+   path is the model's own stream. Deferring *every* rank
    (`MOEX_MTP_DEFER_ALL=1`) is worse (52.4 tok/s): the md work then runs on the same host thread that must service
    the next layer's routing, so the host itself stalls.
 2. **Fence cost in route_export_k.** The kernel's block-wide `__threadfence_system()` measured ~0.3 ms/layer on

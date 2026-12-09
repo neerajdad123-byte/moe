@@ -17,7 +17,7 @@ Container 34 GB; 18.6 GB of experts locked in RAM; ~1.6–1.8k int4 experts cach
 |---|---|
 | decode, no MTP | ~41 tok/s |
 | decode, MTP + q4 round graph | **51–58 tok/s** |
-| decode, MTP + deferred pairs (`MOEX_MTP_DEFER=1`, approximate, top-4 build) | **62–65 tok/s** |
+| decode, MTP + deferred pairs (`MOEX_MTP_DEFER=1`, top-4; different-but-coherent trajectory) | **62–65 tok/s** |
 | draft acceptance | 75–83% (~2.4 tokens/round) |
 | TTFT, 256-token prompt | ~1.1 s |
 
@@ -64,8 +64,10 @@ Prebuilt engine (no build): [`dist/moex.exe`](dist/moex.exe) — Windows x64, NV
    .\moex.exe chat --model .\q4-moex-mtp --mtp --ctx 2048 --load
    ```
 
-For the fastest decode measured on a 6 GB card (approximate: 75% of the CPU expert contributions are applied one
-layer late), build with `MOEX_TOPK=4` and run with:
+For the fastest decode measured on a 6 GB card, build with `MOEX_TOPK=4` and run with the deferred-pair mode. It is
+**approximate**: 75% of the CPU expert contributions are applied one layer late, and it measurably changes the output
+trajectory (76-79% of greedy tokens differ on two test prompts, while the text stays coherent). Use the strict
+command above when output fidelity matters.
 
 ```powershell
 $env:MOEX_MTP_DEFER="1"; $env:MOEX_CPU_THREADS="6"
