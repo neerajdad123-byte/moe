@@ -156,19 +156,29 @@ Three measured changes to the MTP round, all token-identical where the math is u
 Best config measured: **65.5 tok/s**, 2.35 tokens/round, 78.5% acceptance, layers 29.4 ms + lm_head 2.8 + MTP 3.4.
 `MOEX_MTP_DEFER=1 MOEX_CPU_THREADS=6`, top-4 build with the round graph.
 
-### The round is launch-bound, not compute-bound (nsys, graph node tracing)
+### Where the round's time goes (nsys, graph node tracing; corrected)
 
-Profiling one run with `--cuda-graph-trace=node` gives the true per-kernel picture. Per round the 40 layers are
-~1,500 kernel launches; their durations sum to ~17 ms, but the layer phase walls at ~29 ms. The per-kernel gaps
-(~8-12 ms/round) are the graph-node dispatch, and they are now the largest single item - bigger than the dense
-GEMVs (~9 ms), the GPU hit-experts (~4.7 ms: ~61 us per 0.52 MB expert, ~9 GB/s at the low parallelism of a layer's
-few hit experts), attention/DeltaNet/HC (~3.3 ms) and the remaining CPU wait (1.6 ms). The fence fix above is part of
-this (the export went from ~0.3 ms to 10 us/layer).
+Profiling with `--cuda-graph-trace=node` gives ~1,700 kernels per round. The classes, per round:
 
-Consequence: the next 100 tok/s attempt is **kernel fusion** (the HC pre/post chains are 9 launches each, twice a
-layer) and giving the hit-expert GEMV more blocks, not more quantization. The measured GPU work alone is ~17 ms, so
-a 2.4-token round could in principle reach ~23-24 ms (about 100 tok/s) only if almost all of the dispatch gap is
-removed; a 50% reduction gives ~80 tok/s.
+| class | ms/round | note |
+|---|---:|---|
+| int8 dense GEMVs (`gemv_i8_k`) | ~12 | 2.1 GB at ~178 GB/s - at the bandwidth roofline |
+| int6 dense + lm_head (`gemv_q6_k`) | ~5.6 | lm_head alone ~2.5-2.8; dn_out/sh_d ~1.2 |
+| GPU hit-expert GEMVs (`pairs_*`, `tc_*`) | ~5-8 | the one class with real headroom (24-77 GB/s) |
+| deferred-pair wait (`wait_add_k`) | ~1.6 | the remaining CPU exposure at defer=1 |
+| DeltaNet recurrence | ~1.6 | |
+| HC / PLE / norms / router | ~3-4 | |
+| host build + tail (overlapped) | 0.14 + 7.8 | the tail is the deferred CPU work; it overlaps the GPU |
+
+An earlier estimate that the round was dominated by graph-node dispatch was wrong: fusing 240 launches out of the
+round (the HC pre chain, bitwise-identical tokens) changed nothing measurable, which puts the per-launch gap at
+~2 us. The int8 dense is at ~95% of the measured bandwidth, so it cannot be improved without fewer bytes; the
+expert GEMVs run well below bandwidth and are the remaining GPU headroom (~2-4 ms if they reached ~100 GB/s).
+
+Consequence for the goal: with these bytes and 2.35 tokens/round the GPU work is ~27-30 ms, so the design's floor
+is ~78-88 tok/s. 100 needs fewer bytes per token (int4 dense measured 60% acceptance - rejected) or more verified
+tokens per round, i.e. a drafter that accepts 5-6 of 7 on this quantized target; the public DFlash2 accepts ~2.3-3.3
+of 7 here because it was trained on the bf16 model's taps.
 
 ## Top-2/top-3 and where the round's 40 ms goes (2026-12-09)
 

@@ -1290,13 +1290,9 @@ struct Engine {
     void hc_pre_rows(const Mat& di, const Mat& up, const half* nrm, const float* src, float* hm, float* inj, int T) {
         rmsnorm_hc(src, nrm, HNc, HCG, D, EPS, T, cs);
         gemm(di, HNc, hdi_c, T, HCG * D, 256 + HCG, cs);  // fused down | inject, row stride 256 + HCG
-        hc_silu_stride(hdi_c, T, 256, 256 + HCG, (float)HCG, cs);
-        hc_gather(hdnc, hdi_c, T, 256, 256 + HCG, 0, cs);
+        hc_gate_silu_k<<<dim3((256 + HCG + 255) / 256, T), 256, 0, cs>>>(hdi_c, hdnc, inj, HCG, 256);
         gemm(up, hdnc, hupc, T, 256, HCG * D, cs);
-        hc_sigmoid_k<<<(T * HCG * D + 255) / 256, 256, 0, cs>>>(hupc, T * HCG * D, 1.f, 1.f);
-        hc_mix_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(HNc, hupc, hm, HCG, D);
-        hc_gather(inj, hdi_c, T, HCG, 256 + HCG, 256, cs);
-        hc_sigmoid_k<<<(T * HCG + 255) / 256, 256, 0, cs>>>(inj, T * HCG, 2.f, 1.f / (float)HCG);
+        hc_mix_sig_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(HNc, hupc, hm, HCG, D);
     }
     void hc_mix_w(const float* src, const half* nrm, const Mat& down, const Mat& up, float* out) {
         rmsnorm_hc(src, nrm, HNc, HCG, D, EPS, 1, cs);
@@ -3202,6 +3198,7 @@ int main(int argc, char** argv) {
                     eng.mtp_rounds, 100.0 * eng.mtp_acc / std::max(1LL, eng.mtp_drafted), 1.0 + eng.mtp_acc / r,
                     eng.round_fallbacks ? " (round graph fallbacks)" : "",
                     1e3 * eng.mt[1] / r, 1e3 * eng.mt[2] / r, 1e3 * eng.mt[3] / r, 1e3 * eng.mt[4] / r, 1e3 * eng.mt[5] / r);
+            fprintf(stderr, "    round host: build %.2f ms, tail %.2f ms per round\n", 1e3 * eng.vt[0] / r, 1e3 * eng.vt[1] / r);
             if (eng.df_on) {
                 fprintf(stderr, "    dflash accepted/round:");
                 for (int i = 0; i <= DF_DRAFTS; i++) fprintf(stderr, " %d:%.0f%%", i, 100.0 * eng.df_hist[i] / std::max(1LL, eng.mtp_rounds));

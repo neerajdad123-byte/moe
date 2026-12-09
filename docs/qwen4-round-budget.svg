@@ -1,41 +1,45 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="780" height="310" viewBox="0 0 780 310" font-family="Segoe UI, Arial, sans-serif">
-  <rect width="780" height="310" fill="#ffffff"/>
-  <text x="24" y="30" font-size="18" font-weight="600" fill="#1b1b1b">Where a 35.9 ms MTP round goes — top-4, chain 2, defer=1, 6 CPU threads</text>
-  <text x="24" y="50" font-size="12" fill="#666">65.5 tok/s, 2.35 tokens/round. nsys graph-node tracing: kernel durations sum to ~17 ms; the rest is dispatch.</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="300" viewBox="0 0 800 300" font-family="Segoe UI, Arial, sans-serif">
+  <rect width="800" height="300" fill="#ffffff"/>
+  <text x="24" y="30" font-size="18" font-weight="600" fill="#1b1b1b">Where a 35.6 ms MTP round goes — top-4, chain 2, defer=1, 6 CPU threads</text>
+  <text x="24" y="50" font-size="12" fill="#666">65.5 tok/s, 2.35 tokens/round. nsys graph-node tracing, per round. The int8 dense runs at ~178 GB/s (roofline).</text>
 
   <g transform="translate(30,80)">
-    <!-- scale: 14 px per ms, 0..36 ms = 504 px; bars stacked left to right -->
-    <rect x="0"   y="20" width="238" height="46" fill="#2f6fd0"/>
-    <rect x="238" y="20" width="151" height="46" fill="#c05050"/>
-    <rect x="389" y="20" width="22"  height="46" fill="#d04848"/>
-    <rect x="411" y="20" width="39"  height="46" fill="#d08a2f"/>
-    <rect x="450" y="20" width="48"  height="46" fill="#8a5bd0"/>
-    <rect x="498" y="20" width="6"   height="46" fill="#888888"/>
-    <text x="119" y="48" font-size="13" text-anchor="middle" fill="#fff">GPU kernel time 17.0 ms</text>
-    <text x="313" y="48" font-size="13" text-anchor="middle" fill="#fff">graph-node dispatch ~10.8</text>
-    <text x="400" y="90" font-size="11" fill="#666">CPU wait 1.6</text>
-    <text x="430" y="104" font-size="11" fill="#666">lm_head 2.8</text>
-    <text x="474" y="118" font-size="11" fill="#666">MTP layer 3.4</text>
+    <!-- scale: 14 px per ms; total 35.6 ms = 498 px -->
+    <rect x="0"   y="20" width="168" height="46" fill="#2f6fd0"/>
+    <rect x="168" y="20" width="79"  height="46" fill="#4a8fe0"/>
+    <rect x="247" y="20" width="84"  height="46" fill="#6aa9e8"/>
+    <rect x="331" y="20" width="23"  height="46" fill="#d04848"/>
+    <rect x="354" y="20" width="23"  height="46" fill="#57a06a"/>
+    <rect x="377" y="20" width="49"  height="46" fill="#9aa0a8"/>
+    <rect x="426" y="20" width="39"  height="46" fill="#d08a2f"/>
+    <rect x="465" y="20" width="47"  height="46" fill="#8a5bd0"/>
+    <rect x="512" y="20" width="6"   height="46" fill="#888888"/>
+
+    <text x="84"  y="48" font-size="12" text-anchor="middle" fill="#fff">int8 dense ~12</text>
+    <text x="207" y="48" font-size="11" text-anchor="middle" fill="#fff">int6 5.6</text>
+    <text x="289" y="48" font-size="11" text-anchor="middle" fill="#fff">hit experts 5-8</text>
+    <text x="456" y="90" font-size="11" fill="#666">lm_head 2.8</text>
+    <text x="492" y="104" font-size="11" fill="#666">MTP layer 3.3</text>
 
     <text x="0"   y="132" font-size="11" fill="#444">0</text>
     <text x="147" y="132" font-size="11" fill="#444">10.5 ms</text>
     <text x="294" y="132" font-size="11" fill="#444">21 ms</text>
     <text x="441" y="132" font-size="11" fill="#444">31.5 ms</text>
 
-    <!-- memory roofline ~14.9 ms -->
-    <line x1="209" y1="8" x2="209" y2="76" stroke="#1b1b1b" stroke-dasharray="4 3"/>
-    <text x="214" y="12" font-size="11" fill="#1b1b1b">memory roofline ~14.9 ms (~2.8 GB at 188 GB/s)</text>
+    <line x1="179" y1="8" x2="179" y2="76" stroke="#1b1b1b" stroke-dasharray="4 3"/>
+    <text x="184" y="12" font-size="11" fill="#1b1b1b">bandwidth roofline for the int8 dense (~11.2 ms)</text>
 
-    <text x="0" y="168" font-size="12" fill="#555">The GPU kernels alone are close to the bandwidth roofline. The ~11 ms of graph-node dispatch across ~1,500 launches</text>
-    <text x="0" y="186" font-size="12" fill="#555">per round is now the largest item; removing most of it is what a ~24 ms / 100 tok/s round needs (kernel fusion,</text>
-    <text x="0" y="204" font-size="12" fill="#555">fatter expert GEMVs), not more quantization.</text>
+    <text x="0" y="168" font-size="12" fill="#555">The int8 dense is at the measured memory roofline (178 GB/s of 188); the GPU hit-expert GEMVs run at only 24-77 GB/s</text>
+    <text x="0" y="186" font-size="12" fill="#555">and are the remaining GPU headroom (~2-4 ms). With these bytes the measured floor is ~78-88 tok/s at 2.35 tokens/round;</text>
+    <text x="0" y="204" font-size="12" fill="#555">100 needs fewer bytes per token or a drafter that accepts 5-6 of 7 on this quantized target.</text>
   </g>
 
-  <g transform="translate(40,286)">
-    <rect x="0" y="-10" width="12" height="12" fill="#2f6fd0"/><text x="18" y="0" font-size="12" fill="#444">GPU kernels</text>
-    <rect x="130" y="-10" width="12" height="12" fill="#c05050"/><text x="148" y="0" font-size="12" fill="#444">dispatch gap</text>
-    <rect x="270" y="-10" width="12" height="12" fill="#d04848"/><text x="288" y="0" font-size="12" fill="#444">CPU wait</text>
-    <rect x="370" y="-10" width="12" height="12" fill="#d08a2f"/><text x="388" y="0" font-size="12" fill="#444">lm_head</text>
-    <rect x="470" y="-10" width="12" height="12" fill="#8a5bd0"/><text x="488" y="0" font-size="12" fill="#444">MTP layer</text>
+  <g transform="translate(40,276)">
+    <rect x="0" y="-10" width="12" height="12" fill="#2f6fd0"/><text x="18" y="0" font-size="12" fill="#444">int8 dense</text>
+    <rect x="120" y="-10" width="12" height="12" fill="#4a8fe0"/><text x="138" y="0" font-size="12" fill="#444">int6 dense</text>
+    <rect x="240" y="-10" width="12" height="12" fill="#6aa9e8"/><text x="258" y="0" font-size="12" fill="#444">hit experts</text>
+    <rect x="360" y="-10" width="12" height="12" fill="#d04848"/><text x="378" y="0" font-size="12" fill="#444">CPU wait</text>
+    <rect x="470" y="-10" width="12" height="12" fill="#57a06a"/><text x="488" y="0" font-size="12" fill="#444">DeltaNet</text>
+    <rect x="580" y="-10" width="12" height="12" fill="#9aa0a8"/><text x="598" y="0" font-size="12" fill="#444">HC/misc</text>
   </g>
 </svg>

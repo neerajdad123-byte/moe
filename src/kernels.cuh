@@ -101,6 +101,27 @@ __global__ void hc_mix_k(const float* __restrict__ hn, const float* __restrict__
     for (int i = 0; i < G; i++) s += wb[i * D + d] * b[i * D + d];
     out[(size_t)t * D + d] = s / G;
 }
+// One launch for the hc_pre chain's elementwise tail: silu(v/G) of the down part -> hout, and 2*sigmoid(v/G)
+// of the G inject columns -> inj. Same float expressions as hc_silu_stride + hc_gather + hc_sigmoid (bitwise equal).
+__global__ void hc_gate_silu_k(const float* __restrict__ x, float* __restrict__ hout, float* __restrict__ inj, int G, int dw) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y, W = dw + G;
+    if (i >= W) return;
+    const float v = x[(size_t)t * W + i];
+    if (i < dw) {
+        const float u = v / (float)G;
+        hout[(size_t)t * dw + i] = u / (1.f + expf(-u));
+    } else inj[(size_t)t * G + (i - dw)] = 2.f / (1.f + expf(-v * (1.f / (float)G)));
+}
+// hc_mix with the up path's sigmoid gate applied inline (same expression as hc_sigmoid_k(x, 1, 1) + hc_mix_k).
+__global__ void hc_mix_sig_k(const float* __restrict__ hn, const float* __restrict__ wraw, float* __restrict__ out, int G, int D) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (d >= D) return;
+    const float* b = hn + (size_t)t * G * D;
+    const float* wb = wraw + (size_t)t * G * D;
+    float s = 0.f;
+    for (int i = 0; i < G; i++) s += (1.f / (1.f + expf(-wb[i * D + d]))) * b[i * D + d];
+    out[(size_t)t * D + d] = s / G;
+}
 __global__ void hc_post_k(float* __restrict__ H, const float* __restrict__ o, const float* __restrict__ inj, int G, int D) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     int i = idx / D, d = idx % D;
