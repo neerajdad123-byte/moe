@@ -138,24 +138,52 @@ lever is a no-op on this laptop.
 tile. A multi-row int4 GEMV (`gemv_q4_multi`, weights read once for 3–8 rows) is now in. It is
 not enabled by default (no quantization in the low-KL path yet).
 
-## DFlash2 — the low-KL path to 100+ (research + plan)
+## DFlash2 block drafter - ported and measured (2026-12-09)
 
-The Qwen4 DFlash2 drafter is public: **Apache-2.0** weights (`RadixArk/Qwen4-35B-A3B-Dflash2`,
-Q8_0 GGUF 411 MB) with an **MIT** CUDA implementation in the Strata PR (`dflash2.cu/.cpp/.hpp`,
-draft policy, packer). Architecture (Qwen4 variant): 5 layers, hidden 2048, 16 heads / 2 KV,
-FFN 6144, **block of 8 (anchor + 7 masks)**, 5 target taps = the **mean of the 4 HC streams
-after layers 19/23/27/31/35**, tap→fc(10240→2048)→per-layer K/V ring, selector top-16, **n=3–4
-draft length optimal** on a 256-expert top-8 MoE, all drafts verified (output exact).
+The public Qwen4 DFlash2 drafter (Apache-2.0, Q8_0 GGUF 411 MB) is now in the engine (`MOEX_DFLASH=<gguf>`), after
+the reference implementation (Strata's MIT `dflash2.cu/.cpp`): the target's 5 taps (the mean of the 4 HC streams
+after layers 19/23/27/31/35) -> fc (10240->2048) -> `enc.output_norm` -> per-layer K/V ring (2064 slots); an 8-row
+block (anchor + 7 masks) with the grouped dynamic 2-tap conv (`*_conv_proj` + `*_conv_base`), per-head q/k RMS +
+neox rope, attention over the ring and all block keys, and the selector (the target lm_head -> top-16 -> the
+rank-256 predecessor/successor walk). The drafter's matrices run int8 + per-row scales on the engine's multi-row
+GEMV; the codebooks stay in mapped host memory. Every draft is verified by the target, so the emitted stream is
+the target's own greedy stream (checked: "The capital of France is" -> " Paris.", "... Italy is" -> " Rome.").
 
-Evidence: on a 32 GB B70, Q4_K_M goes 78.6 plain → **105–112 tok/s** with DFlash2 n=2–4; on
-RTX 3090 sm_86, +15.5% code / +5.6% rename / +3.1% refactor over MTP at draft 4 (prose -4.6%).
+Measured (128-token prompt, greedy, `MOEX_FAST=0`, high priority, loaded desktop):
 
-Plan for moex: capture the 5 taps per accepted row in `pre_layer_q4`; the drafter's context
-ring; the 8-row block; the selector; draft n=4; target verify T=5 (the fixed round graph);
-~0.8 GB VRAM for the Q8 drafter + ring, which costs expert slots on the 6 GB card. Expected on
-the 4050: ~80 tok/s with DFlash2 alone, ~95–100 with the multi-row int4 dense (measured KL
-still pending). The 100 on this 6 GB laptop is at the edge; a 12–16 GB card or 2.5–3-bit QAT
-weights is the comfortable path.
+| target | drafter | drafts/round | tok/s | tokens/round | accepted/draft | target layers ms | drafter block ms |
+|---|---|---|---:|---:|---:|---:|---:|
+| top-8 | MTP head (chain 2) | 2 | 42.5-46.7 | 2.39-2.41 | 74-77% | 44.5-48.1 | 3.6-3.8 |
+| top-8 | DFlash2 | 4 | 29.1 | 2.77 | 44.1% | 75.5 | 13.3 |
+| top-8 | DFlash2 | 7 | 20.4 | 2.83 | 26.1% | 115.5 | 13.8 |
+| top-4 | MTP head (chain 2) | 2 | 55.4-60.3 | 2.44 | 77% | 33.9-37.1 | 3.6 |
+| top-4 | DFlash2 | 2 | 44.5 | 2.40 | 69.8% | 38.6 | 11.6 |
+| top-4 | DFlash2 | 4 | 38.0 | 2.95 | 48.8% | 61.3 | 12.4 |
+| top-4 | DFlash2 | 7 | 30.5 | 3.28 | 32.6% | 87.9 | 12.5 |
+
+Per-position acceptance (top-8, n=7): 0 accepted 22%, 1 39%, 2 9%, 3 2%, 4 24%, 5-6 2% each; at n=2 it is 0:8%,
+1:42%, 2:50%. So the first draft is right 78-92% depending on the run, the second ~50%, later drafts rarely. On a 32 GB B70 the same drafter takes Q4_K_M from 78.6 to
+105-112 tok/s (n=2-4), i.e. nearly 2/2 accepted at n=2.
+
+Why it loses on this box:
+
+- **The verify row is expensive here.** Every extra target row routes its own 4-8 experts; on the 6 GB card the
+  misses run on the CPU and sit on the round's critical path. T=3 -> 8 rows: 34-38 -> 88-116 ms per round (top-4 to
+  top-8). A round pays only if it verifies more tokens per extra row than the CPU misses cost.
+- **The drafter's hidden state drifts.** It was trained on the bf16 target's taps; this engine runs q4 experts +
+  int8 KV + int8 dense, so the first draft stays at 92% but the second halves. The model's own MTP head, trained
+  for this model, still wins at n=2 (77% at the same T=3).
+- **The drafter costs VRAM.** ~310 MB (int8 weights, rings, logits), i.e. ~200 of the 1.67k expert slots; the hit
+  rate drops 79 -> 76%, which alone adds ~10-13 ms to a T=3 round. The block itself costs 11.6-13.8 ms/round
+  (0.47 GB of drafter + head weights read per block).
+- Dropping the context ring entirely drops acceptance to 0% over 63 rounds: the taps and the ring are what make
+  the drafts work, and with them only the syntax tokens (". The capital of") are reliable, not the content.
+
+**Consequence:** the best measured decode remains MTP chain 2 with the round graph: **60.3 tok/s at top-4**
+(lossy) and **51-58 tok/s at top-8** (strict; 55.7-58.2 quiet). DFlash2 is opt-in (`MOEX_DFLASH`, `MOEX_DFLASH_N`)
+and does not beat the MTP head on this machine. The measured per-row costs cap any speculative scheme at ~80-90
+tok/s even with a perfect drafter at n=7/top-4, and 100+ would need the per-row verify cost (CPU-miss bound) to
+fall about 2x: a 12-16 GB card, or 2.5-3-bit QAT weights. On a 32 GB card the same port is the ~1.4x path.
 
 ## Top-k and int4 dense (very-lossy byte cut) — 2026-12-09
 
@@ -175,17 +203,18 @@ loaded desktop:
   the CPU path are the rest. The multi-row int4 kernel works; the dense is not the wall.
 - Consequence: 100 tok/s cannot come from further quantization. With the top-4 layer time
   (~34 ms at T=3, ~45 ms at T=5), it needs **more tokens per round**: the DFlash2 block's 5.5
-  verified tokens/round at T=5 gives ~5.5 / 0.050 s ≈ **110 tok/s** — the port is the 100 path.
+  verified tokens/round at T=5 gives ~5.5 / 0.050 s ≈ **110 tok/s** — the drafter port runs (see below) but the verify economics on this card do not support it.
 
 ## Next
 
-- **Port the DFlash2 drafter** (the model, the taps, the block, the selector, the n=4 verify).
 - **Warm the expert cache after a chunked prefill** (admit the prompt's most-used experts into
   the freed prefill slots) so the first decode tokens are not cold.
 - **Re-measure on a quiet machine.** The video/tabs load moves the same config by 5–30%.
 - **A Qwen4 draft rank.** `DRAFT_RANK` is Qwen3.6's vocabulary ranking; regenerate it for the
   248k Qwen4 vocabulary (draft-only, zero quality risk).
 - **CPU affinity** to the P-cores (8 logical) if Windows still schedules the pool on E-cores.
+- **On a 12-16 GB card** the DFlash2 port is ready (`MOEX_DFLASH=<gguf>`, `MOEX_DFLASH_N=3..4`); a drafter distilled
+  on this engine's quantized taps is the other way to recover its acceptance at n=2-3.
 
 ## Reproduce
 

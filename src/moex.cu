@@ -31,6 +31,7 @@
 #include <vector>
 #include "st.h"
 #include "kernels.cuh"
+#include "df2.cuh"
 #include "cpu_expert.h"
 #include "draft_rank.h"
 #include "spec.h"
@@ -163,6 +164,13 @@ struct Engine {
     DraftLen dlen{getenv("MOEX_NGRAM_MAX") ? std::max(1, std::min(VT - 1, atoi(getenv("MOEX_NGRAM_MAX")))) : 4};
     std::vector<int> drafts;                // this round's drafts
     std::vector<std::vector<TokP>> dqs;     // the distribution each was drawn from (one-hot: head, greedy, --check)
+    // DFlash2 block drafter (MOEX_DFLASH=<gguf>): the target's 5 taps feed a 5-layer block model that drafts 7 tokens
+    // per forward; every draft is verified by the target, so the output is the target's own greedy stream.
+    std::unique_ptr<Df2> df2;
+    bool df_on = false;
+    int df_n = getenv("MOEX_DFLASH_N") ? std::clamp(atoi(getenv("MOEX_DFLASH_N")), 1, DF_DRAFTS) : 4;
+    float* df_taps = nullptr;
+    long long df_hist[DF_ROWS + 1] = {};  // drafts accepted per round
     long long ng_rounds = 0, ng_acc = 0, ng_drafted = 0, ng_gated = 0;
     bool ng_draft = false;
     // Per prompt (reset by prefill): n-gram drafts only while their tokens per ms of round beat the head's (DraftGate;
@@ -1021,6 +1029,7 @@ struct Engine {
             mtp_cat = falloc((size_t)CH * 2 * D); lg2 = falloc((size_t)VT * V); dlog = falloc(V);
             build_draft_head();
             snap_rows = ngram.nmin ? dlen.kmax : mtp2 > 0 ? std::max(2, mtp_chain) : 1;
+            if (getenv("MOEX_DFLASH")) snap_rows = std::max(snap_rows, df_n);  // the DFlash verify window is up to df_n + 1 rows
             CK(cudaHostAlloc((void**)&sexp_h, ARGMAX_BLOCKS * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void**)&sexp_hd, sexp_h, 0));
             snap = falloc(NDN * DNS); rsnap = falloc((size_t)snap_rows * RSTRIDE);
             if (snap_rows > 1) {  // replay inputs for rows 1 .. kmax - 1 (~1 MB per draft row)
@@ -1028,6 +1037,25 @@ struct Engine {
                 rp_out = falloc((size_t)(snap_rows - 1) * DVH * DNV);
             }
             snap_bytes = (NDN * DNS + (size_t)snap_rows * RSTRIDE + (snap_rows > 1 ? NDN * (snap_rows - 1) * (DC + 2 * DVH) + (size_t)(snap_rows - 1) * DVH * DNV : 0)) * 4;
+        }
+        if (const char* dfp = getenv("MOEX_DFLASH")) {  // the DFlash2 block drafter (~310 MB of VRAM, taken from the expert cache)
+            if (dfp[0] && has_mtp && q4 && !f16) {
+                df2 = std::make_unique<Df2>();
+                std::string derr;
+                const double d0 = now();
+                df2->embed = embed;  // the target's pieces: load() sizes the head's logit buffer from V
+                df2->lm = lm_head;
+                df2->V = V;
+                df2->cs = cs;
+                if (df2->load(dfp, derr)) {
+                    CK(cudaMalloc(&df_taps, (size_t)DF_CTXMAX * DF_L * D * 4));
+                    const char* ec = getenv("DF2_CAUSAL"), * ep = getenv("DF2_PLAIN");
+                    df2->df_causal = ec ? atoi(ec) : 0;
+                    df2->df_plain = ep ? atoi(ep) : 0;
+                    df_on = true;
+                    fprintf(stderr, "[dflash] %s: %d drafts/block, loaded in %.1f s\n", dfp, df_n, now() - d0);
+                } else fprintf(stderr, "[dflash] off: %s\n", derr.c_str());
+            } else if (dfp[0]) fprintf(stderr, "[dflash] off: MOEX_DFLASH needs --mtp and the q4 model\n");
         }
         eq.assign(NKEY, nullptr); es.assign(NKEY, nullptr);
         for (int l = 0; l < NL + has_mtp; l++) for (int e = 0; e < E; e++) {
@@ -1617,13 +1645,28 @@ struct Engine {
                 seed_hc(Hc, rows_d, T, HCG, D, cs);
                 set_int_k<<<1, 1, 0, cs>>>(pos_d, pos0 + c0);
                 for (int l = 0; l < NL; l++) chunk_layer(l, T, pt, false);
+                if (df_on) {
+                    df2->context(df_taps, T, pos0 + c0);  // the drafter's K/V ring for this chunk's rows
+                    if (getenv("DF2_DUMP") && c0 == 0) {
+                        CK(cudaStreamSynchronize(cs));
+                        std::vector<float> tv((size_t)2 * DF_L * D), hv(D);
+                        CK(cudaMemcpy(tv.data(), df_taps, tv.size() * 4, cudaMemcpyDeviceToHost));
+                        CK(cudaMemcpy(hv.data(), df2->hctx, D * 4, cudaMemcpyDeviceToHost));
+                        auto nrm = [](const float* p, int n) { double s = 0; for (int i = 0; i < n; i++) s += (double)p[i] * p[i]; return sqrt(s); };
+                        for (int r = 0; r < 2; r++) {
+                            fprintf(stderr, "[df2dump] row %d tap norms:", r);
+                            for (int t = 0; t < DF_L; t++) fprintf(stderr, " %.2f", nrm(tv.data() + ((size_t)r * DF_L + t) * D, D));
+                            fprintf(stderr, " | v0 %.3f %.3f %.3f | hctx norm %.2f  v0 %.3f %.3f\n", tv[r * DF_L * D], tv[r * DF_L * D + 1], tv[r * DF_L * D + 2], nrm(hv.data(), D), hv[0], hv[1]);
+                        }
+                    }
+                }
                 const bool last = c0 + T == n;
                 if (last && follow < 0) {
                     hc_final(Hc + (size_t)(T - 1) * HCG * D, h);
                     gemv(lm_head, h, logits, D, V, cs);
                     next = pick_token();
                 }
-                if (has_mtp) {  // the MTP layer's rows for this chunk: prompt KV, and the first draft from the last chunk
+                if (has_mtp && !df_on) {  // the MTP layer's rows for this chunk: prompt KV, and the first draft from the last chunk
                     const int last_tok = !last ? ids[c0 + T] : (follow >= 0 ? follow : next);
                     draft = mtp_forward_q4(ids + c0 + 1, T, last_tok, pos0 + c0 + 1, pt, false);
                     if (last && follow < 0) choose_draft(draft, next);
@@ -1638,6 +1681,14 @@ struct Engine {
             Hc = sHc; HNc = sHNc; hmixc = shmix; hdi_c = shdi; hdnc = shdn; hupc = shup; hinjc_a = shia; hinjc_f = shif;
             ple_emb_c = spe; ple_keyc = spk; ple_valc = spv; ple_gatec = spg; ple_gnc = spn; ple_convc = spc;
             Hm = sHm; mtp_cat4 = smc; Hcur = sHcur;
+            if (df_on) {  // the first block: the prompt is in the ring, the anchor is the first token to generate
+                const int ft = follow >= 0 ? follow : next;
+                std::vector<int> d;
+                if (ft >= 0 && df2->round(nullptr, 0, 0, ft, pos0 + n, d)) {
+                    drafts.clear(); dqs.clear();
+                    for (int t : d) { drafts.push_back(t); dqs.push_back({{t, 1.0}}); }
+                }
+            }
             if (!quiet) fprintf(stderr, "[prefill] %d tok in %.2f s = %.1f tok/s (Qwen4 chunk %d)\n", n, now() - pt0, n / (now() - pt0), QCH);
             return follow >= 0 ? follow : next;
         }
@@ -1700,6 +1751,15 @@ struct Engine {
         return next;
     }
 
+    // DFlash2: after a tap layer's MoE lands in Hcur's 4 streams, keep the mean stream for the drafter's context.
+    void df_tap(int l, int T) {
+        if (!df_on || !df_taps) return;
+        int idx = -1;
+        for (int i = 0; i < DF_L; i++) if (DF_TAPS[i] == l) { idx = i; break; }
+        if (idx < 0) return;
+        df2_tap_rows_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(Hcur, df_taps + (size_t)idx * D, DF_L * D, D, HCG);
+        if (getenv("DF2_SYNC")) CK(cudaGetLastError());
+    }
     // Qwen4's layer over T rows of Hcur (the 4 hyper-connection streams). The MoE tail (shared expert, hc_post) runs
     // in chunk_layer, like decode's enqueue_layer.
     void pre_layer_q4(int l, int T, bool verify, bool ev) {
@@ -1968,7 +2028,7 @@ struct Engine {
                 if (verify) { CK(cudaEventRecord(ev_mb[l], cs)); ev_set[l] = 1; }  // read in the next round (completed by then)
                 pairs_reduce_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(ypair, ycpu_d, moec, TOPK, D);
                 gated_add_rows_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(moec, shs, shl, D);
-                if (q4) hc_post(Hcur, moec, hinjc_f, HCG, D, T, cs);  // the block's output back into the 4 streams
+                if (q4) { hc_post(Hcur, moec, hinjc_f, HCG, D, T, cs); df_tap(l, T); }  // the block's output back into the 4 streams
                 if (verify) { for (int key : admits_todo) admit(key); admits_todo.clear(); start_admissions(); }
                 if (vs_on) vt[1] += now() - j0;
                 lap(8);
@@ -2202,7 +2262,7 @@ struct Engine {
                 wait_add_k<<<1, 256, 0, cs>>>(nullptr, nullptr, seq_d, dflag_hd + l, 0, abort_hd, l, NL, spin_ns, rwait_hd, r_use);
                 pairs_reduce_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(ypair, ycpu_d, moec, TOPK, D, r_use);
                 gated_add_rows_k<<<dim3((D + 255) / 256, T), 256, 0, cs>>>(moec, shs, shl, D);
-                if (q4) hc_post(Hcur, moec, hinjc_f, HCG, D, T, cs);
+                if (q4) { hc_post(Hcur, moec, hinjc_f, HCG, D, T, cs); df_tap(l, T); }
             } });
             if (!g) { rgraph_off = true; return false; }
         }
@@ -2333,9 +2393,15 @@ struct Engine {
     double mtp_gwait = 0;  // s the GPU idled between the two (rounds before the last)
     double rb_t[2] = {};
     std::vector<int> mtp_round(int y, int p) {
-        if (drafts.empty()) set_drafts({draft});
+        if (drafts.empty()) {
+            if (df_on) {  // no round filled them (a resumed position): draft from the ring as it is
+                std::vector<int> d;
+                if (df2->round(nullptr, 0, 0, y, p, d)) for (int t : d) { drafts.push_back(t); dqs.push_back({{t, 1.0}}); }
+            }
+            if (drafts.empty()) set_drafts({draft});
+        }
         // snap holds kmax rows; the KV cache ends at ctx
-        const int K = std::max(0, std::min({(int)drafts.size(), ngram.nmin ? dlen.kmax : mtp_chain, ctx - 1 - p})), T = K + 1;
+        const int K = std::max(0, std::min({(int)drafts.size(), ngram.nmin ? dlen.kmax : (df_on ? df_n : mtp_chain), ctx - 1 - p})), T = K + 1;
         drafts.resize(K); dqs.resize(K);
         double pt[5] = {}, t0 = now();
         const double tr = t0;
@@ -2376,6 +2442,22 @@ struct Engine {
         const std::vector<int> out = spec_verify(drafts, dqs, row_dist, rng);
         mt[5] += now() - t0; t0 = now();
         const int a = (int)out.size() - 1;  // drafts accepted
+        if (df_on) df_hist[std::min(a, DF_DRAFTS)]++;
+        if (df_on && getenv("MOEX_DFLASH_DEBUG") && mtp_rounds <= 10) {  // drafts vs the target's own argmax per row
+            std::vector<float> lgd((size_t)T * V);
+            CK(cudaMemcpy(lgd.data(), lg2, (size_t)T * V * 4, cudaMemcpyDeviceToHost));
+            fprintf(stderr, "  [df] p=%d a=%d/T%d drafts:", p, a, T);
+            for (int t = 0; t < K; t++) fprintf(stderr, " %d", drafts[t]);
+            fprintf(stderr, " | target row argmax:");
+            for (int r = 0; r < T; r++) {
+                const float* row = lgd.data() + (size_t)r * V;
+                int bi = 0;
+                for (int i = 1; i < V; i++) if (row[i] > row[bi]) bi = i;
+                fprintf(stderr, " %d", bi);
+            }
+            fprintf(stderr, " ");
+            fprintf(stderr, "%c", 10);
+        }
         mtp_acc += a; mtp_drafted += K;
         if (ng_draft) { ng_rounds++; ng_acc += a; ng_drafted += K; dlen.update(K, a); }
         tokens += a + 1; note(y);
@@ -2393,26 +2475,33 @@ struct Engine {
         }
         if (!vcaptured) (ng_draft ? gate.ng : gate.head).add(a + 1, deterministic ? 1.0 + 0.1 * (T - 2) : now() - tr);
         const std::vector<int> kept(drafts.begin(), drafts.begin() + a);
-        choose_draft(q4 ? mtp_forward_q4(kept.data(), a + 1, out.back(), p + 1, pt, true)
-                        : mtp_forward(kept.data(), a + 1, out.back(), p + 1, pt, true), out.back());
-        if (mtp2 > 0 && !ng_draft && samp.temp <= 0.f && mtp_chain > 1) {  // chain the head's own output state
-            if (q4)  // the chained input is the MTP block's 4-stream output for row a (before its head mixer)
-                CK(cudaMemcpyAsync(mtp_hsrc, Hm + (size_t)a * HCG * D, (size_t)HCG * D * 4, cudaMemcpyDeviceToDevice, cs));
-            else
-                CK(cudaMemcpyAsync(Xc, Xc + (size_t)a * D, D * 4, cudaMemcpyDeviceToDevice, cs));
-            int cur = draft;
-            for (int i = 1; i < mtp_chain && p + a + 1 + i < ctx; i++) {
-                double c = 0;
-                int nxt;
-                if (q4) {
-                    nxt = mtp_forward_q4(nullptr, 1, cur, p + a + 1 + i, pt, true, &c, mtp_hsrc);
-                    CK(cudaMemcpyAsync(mtp_hsrc, Hm, (size_t)HCG * D * 4, cudaMemcpyDeviceToDevice, cs));
-                } else nxt = mtp_forward(nullptr, 1, cur, p + a + 1 + i, pt, true, &c);
-                m2_tried++;
-                if (c < mtp2) break;
-                drafts.push_back(nxt); dqs.push_back({{nxt, 1.0}});
-                m2_used++;
-                cur = nxt;
+        if (df_on) {  // the committed rows' taps (positions p..p+a) enter the ring; the block anchors at p+a+1
+            std::vector<int> d;
+            drafts.clear(); dqs.clear();
+            if (df2->round(df_taps, a + 1, p, out.back(), p + a + 1, d))
+                for (int t : d) { drafts.push_back(t); dqs.push_back({{t, 1.0}}); }
+        } else {
+            choose_draft(q4 ? mtp_forward_q4(kept.data(), a + 1, out.back(), p + 1, pt, true)
+                            : mtp_forward(kept.data(), a + 1, out.back(), p + 1, pt, true), out.back());
+            if (mtp2 > 0 && !ng_draft && samp.temp <= 0.f && mtp_chain > 1) {  // chain the head's own output state
+                if (q4)  // the chained input is the MTP block's 4-stream output for row a (before its head mixer)
+                    CK(cudaMemcpyAsync(mtp_hsrc, Hm + (size_t)a * HCG * D, (size_t)HCG * D * 4, cudaMemcpyDeviceToDevice, cs));
+                else
+                    CK(cudaMemcpyAsync(Xc, Xc + (size_t)a * D, D * 4, cudaMemcpyDeviceToDevice, cs));
+                int cur = draft;
+                for (int i = 1; i < mtp_chain && p + a + 1 + i < ctx; i++) {
+                    double c = 0;
+                    int nxt;
+                    if (q4) {
+                        nxt = mtp_forward_q4(nullptr, 1, cur, p + a + 1 + i, pt, true, &c, mtp_hsrc);
+                        CK(cudaMemcpyAsync(mtp_hsrc, Hm, (size_t)HCG * D * 4, cudaMemcpyDeviceToDevice, cs));
+                    } else nxt = mtp_forward(nullptr, 1, cur, p + a + 1 + i, pt, true, &c);
+                    m2_tried++;
+                    if (c < mtp2) break;
+                    drafts.push_back(nxt); dqs.push_back({{nxt, 1.0}});
+                    m2_used++;
+                    cur = nxt;
+                }
             }
         }
         mt[3] += now() - t0;
@@ -3111,6 +3200,11 @@ int main(int argc, char** argv) {
                     eng.mtp_rounds, 100.0 * eng.mtp_acc / std::max(1LL, eng.mtp_drafted), 1.0 + eng.mtp_acc / r,
                     eng.round_fallbacks ? " (round graph fallbacks)" : "",
                     1e3 * eng.mt[1] / r, 1e3 * eng.mt[2] / r, 1e3 * eng.mt[3] / r, 1e3 * eng.mt[4] / r, 1e3 * eng.mt[5] / r);
+            if (eng.df_on) {
+                fprintf(stderr, "    dflash accepted/round:");
+                for (int i = 0; i <= DF_DRAFTS; i++) fprintf(stderr, " %d:%.0f%%", i, 100.0 * eng.df_hist[i] / std::max(1LL, eng.mtp_rounds));
+                fprintf(stderr, "\n");
+            }
         }
     };
     if (!trace_path.empty() && !(eng.trace = fopen(trace_path.c_str(), "wb"))) { fprintf(stderr, "cannot write %s\n", trace_path.c_str()); return 1; }
