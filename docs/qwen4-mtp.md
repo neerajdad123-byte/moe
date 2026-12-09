@@ -111,8 +111,55 @@ chunked path streams experts for the GEMM without admitting them to the cache, s
 decode tokens refill it; the quiet repeats reached 55.7/58.2 tok/s (83.7% hit, 2.6 ms CPU),
 the loaded ones 39–46. The continuation matched the per-token prefill in the tested case.
 
+## Round graph beyond 32 pairs (fixed) and the MTP chain sweep (2026-12-09)
+
+`route_export_k` (the whole-round graph's GPU routing) used a single 32-bit hit mask and
+`ie[32]/cnt[32]/sp[32]` arrays. T=3 (24 pairs) fit; T=5 (40) overflowed -> CUDA misaligned
+address. Fixed: four mask words (up to 128 pairs) and 128-entry arrays; the temporary T>3
+per-layer fallback is gone. This is what a DFlash 8-token block (T=9) needs.
+
+The same fix let me measure real MTP chain lengths (strict, high priority, loaded desktop):
+
+| chain | tok/s | tokens/round | layers ms/round | lm_head | mtp layer | rollback |
+|---|---|---|---|---|---|---|
+| 2 | 46.7 | 2.41 | 44.5 | 2.8 | 3.6 | 0.4 |
+| 4 | 43.1 | 3.04 | 60.7 | 2.9 | 6.1 | 0.6 |
+| 8 | 38.1 | 3.61 | 79.6 | 4.0 | 8.4 | 0.7 |
+
+Longer chains **lose**: the target-layer cost grows with every extra verify row and each extra
+draft adds <1 token. The MTP chain beyond 2 is dead; the target's 40 layers dominate the round
+(44–80 ms). See `docs/qwen4-perf.svg`.
+
+**Display VRAM:** the dGPU is at **0 MiB** with no engine loaded; the display is on the iGPU.
+The 1.06 GB "in use before load" is the CUDA/WDDM context, not freeable display memory. That
+lever is a no-op on this laptop.
+
+**Int4 dense:** the q4 dense ran 3.5x slower because `gemm` sent S=3 into the 64-token WMMA
+tile. A multi-row int4 GEMV (`gemv_q4_multi`, weights read once for 3–8 rows) is now in. It is
+not enabled by default (no quantization in the low-KL path yet).
+
+## DFlash2 — the low-KL path to 100+ (research + plan)
+
+The Qwen4 DFlash2 drafter is public: **Apache-2.0** weights (`RadixArk/Qwen4-35B-A3B-Dflash2`,
+Q8_0 GGUF 411 MB) with an **MIT** CUDA implementation in the Strata PR (`dflash2.cu/.cpp/.hpp`,
+draft policy, packer). Architecture (Qwen4 variant): 5 layers, hidden 2048, 16 heads / 2 KV,
+FFN 6144, **block of 8 (anchor + 7 masks)**, 5 target taps = the **mean of the 4 HC streams
+after layers 19/23/27/31/35**, tap→fc(10240→2048)→per-layer K/V ring, selector top-16, **n=3–4
+draft length optimal** on a 256-expert top-8 MoE, all drafts verified (output exact).
+
+Evidence: on a 32 GB B70, Q4_K_M goes 78.6 plain → **105–112 tok/s** with DFlash2 n=2–4; on
+RTX 3090 sm_86, +15.5% code / +5.6% rename / +3.1% refactor over MTP at draft 4 (prose -4.6%).
+
+Plan for moex: capture the 5 taps per accepted row in `pre_layer_q4`; the drafter's context
+ring; the 8-row block; the selector; draft n=4; target verify T=5 (the fixed round graph);
+~0.8 GB VRAM for the Q8 drafter + ring, which costs expert slots on the 6 GB card. Expected on
+the 4050: ~80 tok/s with DFlash2 alone, ~95–100 with the multi-row int4 dense (measured KL
+still pending). The 100 on this 6 GB laptop is at the edge; a 12–16 GB card or 2.5–3-bit QAT
+weights is the comfortable path.
+
 ## Next
 
+- **Port the DFlash2 drafter** (the model, the taps, the block, the selector, the n=4 verify).
 - **Warm the expert cache after a chunked prefill** (admit the prompt's most-used experts into
   the freed prefill slots) so the first decode tokens are not cold.
 - **Re-measure on a quiet machine.** The video/tabs load moves the same config by 5–30%.

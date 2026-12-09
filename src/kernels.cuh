@@ -315,6 +315,9 @@ inline int persistent_blocks();
 template <int WARPS, int NT, bool GX = false>
 __global__ void gemv_q6_k(const uint8_t* __restrict__ Q, const uint8_t* __restrict__ Qh, const float* __restrict__ s,
                           const float* __restrict__ x, float* __restrict__ y, int I, int O);
+template <int WARPS, int NT>
+__global__ void gemv_q4_multi_k(const uint8_t* __restrict__ Q, const float* __restrict__ s,
+                                const float* __restrict__ x, float* __restrict__ y, int I, int O);
 // x staged in shared memory when NT rows fit in Q6_SMEM (lm_head, 2048 wide: all 8 rows); wider inputs with more rows
 // (dn_out, 4096 wide: 6 .. 8 rows would need up to 147 KB) read x from global / L1, measured faster than the int6 GEMM
 // there but 1.3x slower than it on lm_head. Each row is summed exactly as the 1-row GEMV. gemv_q6_init() once first.
@@ -327,6 +330,15 @@ inline void gemv_q6(const Mat& m, const float* x, float* y, int I, int O, cudaSt
 }
 template <int NT> inline void q6_attr() { CK(cudaFuncSetAttribute(gemv_q6_k<8, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q6_SMEM)); }
 inline void gemv_q6_init() { q6_attr<1>(); q6_attr<2>(); q6_attr<3>(); q6_attr<4>(); q6_attr<5>(); q6_attr<6>(); q6_attr<7>(); q6_attr<8>(); }
+// int4 dense, NT rows at once: same as gemv_q4_k but each weight is read once for all rows. Used by gemm() for the
+// MTP round (S = 3..8); without it those rounds fell into the 64-token WMMA tile and ran 3.5x slower.
+template <int NT>
+inline void gemv_q4_multi(const Mat& m, const float* x, float* y, int I, int O, cudaStream_t st) {
+    const int sm = NT * (I + I / 8) * 4, nb = std::min(persistent_blocks(), (O + 7) / 8);
+    gemv_q4_multi_k<8, NT><<<nb, 256, sm, st>>>(m.q4, m.s, x, y, I, O);
+}
+template <int NT> inline void q4_attr() { CK(cudaFuncSetAttribute(gemv_q4_multi_k<8, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q6_SMEM)); }
+inline void gemv_q4_init() { q4_attr<3>(); q4_attr<4>(); q4_attr<5>(); q4_attr<6>(); q4_attr<7>(); q4_attr<8>(); }
 
 inline void gemv(const Mat& m, const float* x, float* y, int I, int O, cudaStream_t st = 0) {
     constexpr int WARPS = 8;
@@ -473,6 +485,17 @@ inline void gemm(const Mat& m, const float* X, float* Y, int S, int I, int O, cu
         }
         return;
     }
+    if (m.q4 && S >= 3 && S <= 8) {  // small row counts: one GEMV over the int4 weights for all rows
+        const int sm = S * (I + I / 8) * 4;
+        if (sm <= Q6_SMEM) {
+            switch (S) {
+                case 3: gemv_q4_multi<3>(m, X, Y, I, O, st); break; case 4: gemv_q4_multi<4>(m, X, Y, I, O, st); break;
+                case 5: gemv_q4_multi<5>(m, X, Y, I, O, st); break; case 6: gemv_q4_multi<6>(m, X, Y, I, O, st); break;
+                case 7: gemv_q4_multi<7>(m, X, Y, I, O, st); break; default: gemv_q4_multi<8>(m, X, Y, I, O, st);
+            }
+            return;
+        }
+    }
     if (S <= 2) {  // tensor-core tiles of 64 tokens would waste 62 of them
         if (S == 2 && m.q6) gemv_q6<2>(m, X, Y, I, O, st);
         else for (int t = 0; t < S; t++) gemv(m, X + (size_t)t * I, Y + (size_t)t * O, I, O, st);
@@ -617,6 +640,33 @@ __global__ void gemv_q4_k(const uint8_t* __restrict__ Q, const float* __restrict
         for (int c = lane; c < I / 32; c += 32) acc += dot32_i4(__ldcs(wr + c), xs + 36 * c) * sr[c >> 1];
         acc = warp_sum(acc);
         if (lane == 0) y[row] = acc;
+    }
+}
+
+template <int WARPS, int NT>
+__global__ void gemv_q4_multi_k(const uint8_t* __restrict__ Q, const float* __restrict__ s,
+                                const float* __restrict__ x, float* __restrict__ y, int I, int O) {
+    extern __shared__ __align__(16) float xs[];  // NT x [xpad_size(I)]
+    for (int t = 0; t < NT; t++)
+        for (int i = threadIdx.x; i < I; i += blockDim.x) xs[t * xpad_size(I) + xpad(i)] = x[(size_t)t * I + i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, G = I / EGS_DENSE;
+    for (int row = blockIdx.x * WARPS + (threadIdx.x >> 5); row < O; row += gridDim.x * WARPS) {
+        const uint4* wr = reinterpret_cast<const uint4*>(Q + (size_t)row * (I / 2));
+        const float* sr = s + (size_t)row * G;
+        float acc[NT] = {};
+#pragma unroll 2
+        for (int c = lane; c < I / 32; c += 32) {
+            const uint4 u = __ldcs(wr + c);
+            const float sc = sr[c >> 1];
+#pragma unroll
+            for (int t = 0; t < NT; t++) acc[t] += dot32_i4(u, xs + (size_t)t * xpad_size(I) + 36 * c) * sc;
+        }
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            const float v = warp_sum(acc[t]);
+            if (lane == 0) y[(size_t)t * O + row] = v;
+        }
     }
 }
 
@@ -1141,13 +1191,13 @@ __global__ void route_export_k(const float* __restrict__ h, const int* __restric
     if (g_skip) return;
     const int n = T * K;
     if (threadIdx.x == 0) {
-        unsigned m = 0;
-        int ni = 0, ie[32], cnt[32];
-        const uint8_t* sp[32];
+        unsigned m[4] = {};  // T*K can be > 32 (a chain or a DFlash block): four 32-bit hit words
+        int ni = 0, ie[128], cnt[128];
+        const uint8_t* sp[128];
         for (int p = 0; p < n; p++) {
             const uint8_t* s = table[key_base + idx[p]];
             if (!s) continue;
-            m |= 1u << p;
+            m[p >> 5] |= 1u << (p & 31);
             int i = 0;
             while (i < ni && ie[i] != idx[p]) i++;
             if (i == ni) { ie[ni] = idx[p]; sp[ni] = s; cnt[ni++] = 0; }
@@ -1155,13 +1205,13 @@ __global__ void route_export_k(const float* __restrict__ h, const int* __restric
         }
         for (int i = 0, st = 0; i < ni; st += cnt[i++]) { items[i].slot = sp[i]; items[i].start = st; items[i].count = 0; }
         for (int p = 0; p < n; p++)
-            if (m >> p & 1) {
+            if (m[p >> 5] >> (p & 31) & 1) {
                 int i = 0;
                 while (ie[i] != idx[p]) i++;
                 pairs[items[i].start + items[i].count++] = {p / K, p, w[p]};
             }
         *nitems = ni;
-        *(volatile unsigned*)hmask = m;
+        for (int q = 0; q < 4; q++) ((volatile unsigned*)hmask)[q] = m[q];
     }
     for (int i = threadIdx.x; i < T * D; i += blockDim.x) h_out[i] = h[i];
     for (int i = threadIdx.x; i < n; i += blockDim.x) { idx_out[i] = idx[i]; w_out[i] = w[i]; }

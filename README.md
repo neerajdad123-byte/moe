@@ -24,6 +24,13 @@ A video player and ~20 browser tabs were open during these runs; the same config
 58 tok/s. These are a floor, not a maximum — re-measure on a quiet machine. Anyone can update this
 table with their own numbers: PR to this branch.
 
+### Next: DFlash2 block drafter (lossless)
+
+The public Qwen4-DFlash2 8-token block drafter (Apache-2.0) is being ported: 5 target taps (mean
+of the 4 HC streams after layers 19/23/27/31/35), a 395M drafter, 7 drafts per pass, every draft
+verified. On a 32 GB B70 it takes Q4_K_M from 78.6 to 105–112 tok/s. Expected ~80 tok/s on this
+6 GB box with the drafter alone, ~95–100 with the multi-row int4 dense (KL pending).
+
 ## Run it
 
 ### Use the published quant (no conversion)

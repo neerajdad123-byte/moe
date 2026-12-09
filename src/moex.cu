@@ -885,6 +885,7 @@ struct Engine {
     void load() {
         double t0 = now();
         gemv_q6_init();
+        gemv_q4_init();
         size_t vf[5], vtot; CK(cudaMemGetInfo(&vf[0], &vtot));  // VRAM audit: free before load, after weights, after the
                                                                 // F16 staging is freed, after the scratch, after the cache
         q4 = C.has("model.layers.1.ple.key_proj.weight");
@@ -1072,7 +1073,7 @@ struct Engine {
             CK(cudaHostAlloc((void**)hp, bytes, cudaHostAllocMapped));
             CK(cudaHostGetDevicePointer((void**)dp, *hp, 0));
         };
-        mapped(&hmask_h, &hmask_hd, 4);
+        mapped(&hmask_h, &hmask_hd, 16);  // 4 hit-mask words: T*K up to 72 (MTP chain / DFlash block)
         mapped(&h_h, &h_hd, D * 4); mapped(&y_h, &y_hd, D * 4); mapped(&w_h, &w_hd, TOPK * 4); mapped(&ids_h, &ids_hd, TOPK * 4);
         CK(cudaMalloc(&hw_d, TOPK * 4)); CK(cudaMalloc(&nh_d, 4));
         CK(cudaMalloc(&table_d, NKEY * sizeof(void*))); CK(cudaMemset(table_d, 0, NKEY * sizeof(void*)));
@@ -2180,7 +2181,6 @@ struct Engine {
     static int stall_ms() { static const int v = stall_env() && strchr(stall_env(), ':') ? atoi(strchr(stall_env(), ':') + 1) : 0; return v; }
     static int stall_every() { static const int v = stall_env() && strrchr(stall_env(), ':') != strchr(stall_env(), ':') ? std::max(1, atoi(strrchr(stall_env(), ':') + 1)) : 1; return v; }
     bool round_layers(int T, double* pt) {  // false: the round graph didn't run (the caller runs the per-layer path)
-        if (T > 3) return false;  // T>3 hits a CUDA misaligned address in this graph (2026-12-09); per-layer is correct
         rows_T = T;
         if (!r_items) {
             CK(cudaMalloc(&r_items, VT * TOPK * sizeof(PairItem))); CK(cudaMalloc(&r_pairs, VT * TOPK * sizeof(Pair)));
@@ -2231,14 +2231,15 @@ struct Engine {
             const double w1 = now();
             pt[0] += w1 - w0;
             clock++;
-            const unsigned m = *(volatile unsigned*)hmask_h;
+            unsigned m[4];
+            for (int q = 0; q < 4; q++) m[q] = ((volatile unsigned*)hmask_h)[q];
             for (auto& v : per) v.clear();
             char cpu_pair[VT * TOPK] = {};
             for (int p = 0; p < T * TOPK; p++) {
                 const int e = ridxc_h[p], key = l * E + e, sl = slot_of[key];
                 touch(key);
                 if (sl >= 0) last[sl] = clock;
-                if (m >> p & 1) { hits++; continue; }
+                if (m[p >> 5] >> (p & 31) & 1) { hits++; continue; }
                 misses++;
                 if (fast_w > 0 && p % TOPK >= FAST_RANK && rwc_h[p] < fast_w) { fast_skipped++; continue; }
                 if (per[e].empty() && sl < 0) adm.push_back(key);
@@ -2246,7 +2247,7 @@ struct Engine {
             }
             if (T >= 2) {  // the [mtp] experts-needed line, as chunk_layer's vs_on
                 unsigned char rows_of[E] = {}, hit_e[E] = {};  // bit t: row t needs e
-                for (int p = 0; p < T * TOPK; p++) { rows_of[ridxc_h[p]] |= 1 << p / TOPK; hit_e[ridxc_h[p]] |= m >> p & 1; }
+                for (int p = 0; p < T * TOPK; p++) { rows_of[ridxc_h[p]] |= 1 << p / TOPK; hit_e[ridxc_h[p]] |= m[p >> 5] >> (p & 31) & 1; }
                 for (int e = 0; e < E; e++) {
                     if (!rows_of[e]) continue;
                     vs[0]++;
@@ -3101,10 +3102,13 @@ int main(int argc, char** argv) {
                 (double)st.misses / dec, 1e3 * st.cpu / dec, st.admits);
         fprintf(stderr, "    host ms/tok: launch %.2f  wait-routing %.2f  cpu-misses %.2f  admissions %.2f | TTFT %.2f s | step graph %s, fallbacks %lld, GPU waited on CPU %.2f ms/tok\n",
                 1e3 * st.ht[0] / dec, 1e3 * st.ht[1] / dec, 1e3 * st.ht[2] / dec, 1e3 * st.ht[3] / dec, st.ttft, eng.step_graph ? "on" : "off", eng.fallbacks, 1e3 * st.gwait / dec);
-        if (eng.has_mtp && eng.mtp_rounds)
-            fprintf(stderr, "    mtp: %lld rounds, draft accepted %.1f%%, %.2f tokens/round%s\n", eng.mtp_rounds,
-                    100.0 * eng.mtp_acc / std::max(1LL, eng.mtp_drafted), 1.0 + (double)eng.mtp_acc / eng.mtp_rounds,
-                    eng.round_fallbacks ? " (round graph fallbacks)" : "");
+        if (eng.has_mtp && eng.mtp_rounds) {
+            const double r = (double)eng.mtp_rounds;
+            fprintf(stderr, "    mtp: %lld rounds, draft accepted %.1f%%, %.2f tokens/round%s | ms/round: layers %.1f lm_head %.1f mtp_layer %.1f rollback %.1f pick %.1f\n",
+                    eng.mtp_rounds, 100.0 * eng.mtp_acc / std::max(1LL, eng.mtp_drafted), 1.0 + eng.mtp_acc / r,
+                    eng.round_fallbacks ? " (round graph fallbacks)" : "",
+                    1e3 * eng.mt[1] / r, 1e3 * eng.mt[2] / r, 1e3 * eng.mt[3] / r, 1e3 * eng.mt[4] / r, 1e3 * eng.mt[5] / r);
+        }
     };
     if (!trace_path.empty() && !(eng.trace = fopen(trace_path.c_str(), "wb"))) { fprintf(stderr, "cannot write %s\n", trace_path.c_str()); return 1; }
     if (!ahead_path.empty() && (trace_path.empty() || !(eng.trace_ahead = fopen(ahead_path.c_str(), "wb")))) {
