@@ -64,4 +64,13 @@ Prebuilt engine (no build): [`dist/moex.exe`](dist/moex.exe) — Windows x64, NV
    .\moex.exe chat --model .\q4-moex-mtp --mtp --ctx 2048 --load
    ```
 
-Tuning log and caveats: [`docs/qwen4-mtp.md`](docs/qwen4-mtp.md).
+For the fastest decode measured on a 6 GB card (approximate: 75% of the CPU expert contributions are applied one
+layer late), build with `MOEX_TOPK=4` and run with:
+
+```powershell
+$env:MOEX_MTP_DEFER="1"; $env:MOEX_CPU_THREADS="6"
+.\moex.exe chat --model .\q4-moex-mtp --mtp --ctx 2048 --load
+```
+
+That measured 65.5-66.1 tok/s (2.35 tokens/round, coherent text); the strict default is 51-58 tok/s.
+Tuning log, profiling and caveats: [`docs/qwen4-mtp.md`](docs/qwen4-mtp.md).
