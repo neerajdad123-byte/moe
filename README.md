@@ -56,6 +56,47 @@ New tests and switches:
 - On Windows, set `MOEX_CUDA_FREE=1` if loading runs out of VRAM. The NVML free count can exceed what CUDA can
   allocate under WDDM.
 
+## Qwen4-35B-A3B — experimental, on this branch
+
+**Qwen4 support is under active development on `feat/qwen4-native`. `main` is deliberately unchanged.**
+Expect rough edges and a changing container/CLI. It is native support (no runtime GGUF requant): int4 gs64
+experts, int8 dense (with `dn_out`/`sh_d`/`lm_head` int6), the IQ4_NL PLE table, the MTP head, chunked
+streaming prefill and a whole-round CUDA graph. The new path currently caps context at **2048** tokens.
+
+### Current best results (strict lossless, `MOEX_FAST=0`)
+
+RTX 4050 Laptop 6 GB / i7-13650HX / 24 GB RAM, greedy, 256-token English prompt:
+
+| configuration | decode | MTP acceptance | TTFT |
+|---|---|---|---|
+| `--mtp`, `MOEX_PRIORITY=high` | **51–58 tok/s** | 75–83%, ~2.4 tokens/round | ~1.1 s |
+| no MTP | ~41 tok/s | — | ~1.3 s |
+
+These were measured with a video player and many browser tabs running; the same config ranged 39–58 tok/s.
+Treat them as a floor, **not a maximum**. This table is community-editable: open a PR to this branch with your
+GPU, RAM, flags and median (the run format and full observations are in [`docs/qwen4-mtp.md`](docs/qwen4-mtp.md)).
+
+### Use it now (prebuilt binary, no build)
+
+1. Download [`dist/moex.exe`](dist/moex.exe) — Windows x64, built from this branch, NVIDIA driver only
+   (unsigned; SmartScreen may need *More info → Run anyway*). Linux: build from source below.
+2. Download the **Qwen4-35B-A3B Q4_K_M GGUF** (3 shards) and the `mtp-Qwen4-35B-A3B-Q4_0.gguf` head; keep the
+   MTP file next to the first shard.
+3. Convert once (~34 GB, a few minutes) — this is the current path; **a pre-converted container is coming up**:
+   ```powershell
+   .\moex.exe import .\Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf --out .\q4-moex-mtp
+   ```
+   It auto-loads the sibling shards and the MTP head, and extracts the 11 GB PLE table.
+4. Run:
+   ```powershell
+   $env:MOEX_PRIORITY="high"; $env:MOEX_FAST="0"
+   .\moex.exe chat --model .\q4-moex-mtp --mtp --ctx 2048 --load
+   ```
+   Use `--no-mtp` if RAM is tight (the draft needs the extra layer-40 experts).
+
+**A pre-converted, no-import container is coming up** (no date yet). Until then, download the GGUF and convert
+it yourself with `moex import`, as above. Details and the tuning log: [`docs/qwen4-mtp.md`](docs/qwen4-mtp.md).
+
 ## Get started in 3 steps
 
 You need: Windows 10/11, an NVIDIA RTX 20 series or newer GPU with 6 GB+ VRAM, NVIDIA driver 580 or newer (older
