@@ -1,6 +1,10 @@
 # moex — Qwen4 branch
 
-Qwen4-35B-A3B support for moex. **Under development / not deployed yet** — `main` is untouched.
+Qwen4-35B-A3B converted to moex's int4-gs64 quant and run by this engine. The engine support is
+**under development / not deployed yet**; `main` is untouched.
+
+**The converted quant is published:** [Neeraj651498/qwen4-35b-a3b-moex-i4-gs64](https://huggingface.co/Neeraj651498/qwen4-35b-a3b-moex-i4-gs64) —
+36.4 GB, 51 files, MTP included. Download it and run; no conversion.
 
 ## Results
 
@@ -22,7 +26,21 @@ table with their own numbers: PR to this branch.
 
 ## Run it
 
-Prebuilt (no build): [`dist/moex.exe`](dist/moex.exe) — Windows x64, NVIDIA driver only, unsigned
+### Use the published quant (no conversion)
+
+```powershell
+pip install -U huggingface_hub
+hf download Neeraj651498/qwen4-35b-a3b-moex-i4-gs64 --local-dir qwen4-moex
+cd qwen4-moex
+.\run.ps1
+```
+
+`run.ps1` sets `MOEX_PRIORITY=high`, `MOEX_FAST=0` and starts `chat --mtp --ctx 2048 --load`. Use
+`--no-mtp` if RAM is tight.
+
+### Or convert the GGUF yourself
+
+Prebuilt engine (no build): [`dist/moex.exe`](dist/moex.exe) — Windows x64, NVIDIA driver only, unsigned
 (SmartScreen: More info → Run anyway). Linux: build from source.
 
 1. Download the **Qwen4-35B-A3B Q4_K_M GGUF** (3 shards) and `mtp-Qwen4-35B-A3B-Q4_0.gguf`; keep the MTP
@@ -37,7 +55,4 @@ Prebuilt (no build): [`dist/moex.exe`](dist/moex.exe) — Windows x64, NVIDIA dr
    .\moex.exe chat --model .\q4-moex-mtp --mtp --ctx 2048 --load
    ```
 
-Use `--no-mtp` if RAM is tight.
-
-A pre-converted, no-import container is coming up (no date). Until then, download the GGUF and convert it
-yourself as above. Tuning log and caveats: [`docs/qwen4-mtp.md`](docs/qwen4-mtp.md).
+Tuning log and caveats: [`docs/qwen4-mtp.md`](docs/qwen4-mtp.md).
