@@ -174,7 +174,7 @@ Profiling with `--cuda-graph-trace=node` gives ~1,700 kernels per round. The cla
 |---|---:|---|
 | int8 dense GEMVs (`gemv_i8_k`) | ~12 | 2.1 GB at ~178 GB/s - at the bandwidth roofline |
 | int6 dense + lm_head (`gemv_q6_k`) | ~5.6 | lm_head alone ~2.5-2.8; dn_out/sh_d ~1.2 |
-| GPU hit-expert GEMVs (`pairs_*`, `tc_*`) | ~5-8 | the one class with real headroom (24-77 GB/s) |
+| GPU hit-expert GEMVs (`pairs_gate_up` + `pairs_down`) | ~4.8 | ~119 us/layer for ~13.5 MB, 113-148 GB/s (near peak) |
 | deferred-pair wait (`wait_add_k`) | ~1.6 | the remaining CPU exposure at defer=1 |
 | DeltaNet recurrence | ~1.6 | |
 | HC / PLE / norms / router | ~3-4 | |
@@ -182,8 +182,8 @@ Profiling with `--cuda-graph-trace=node` gives ~1,700 kernels per round. The cla
 
 An earlier estimate that the round was dominated by graph-node dispatch was wrong: fusing 240 launches out of the
 round (the HC pre chain, bitwise-identical tokens) changed nothing measurable, which puts the per-launch gap at
-~2 us. The int8 dense is at ~95% of the measured bandwidth, so it cannot be improved without fewer bytes; the
-expert GEMVs run well below bandwidth and are the remaining GPU headroom (~2-4 ms if they reached ~100 GB/s).
+~2 us. The int8 dense is at ~95% of the measured bandwidth and the hit-expert GEMVs at ~113-148 GB/s, so neither can be
+improved without fewer bytes; the in-engine headroom is now ~1-3 ms in total.
 
 Consequence for the goal: with these bytes and 2.35 tokens/round the GPU work is ~27-30 ms, so the design's floor
 is ~78-88 tok/s. 100 needs fewer bytes per token (int4 dense measured 60% acceptance - rejected) or more verified
