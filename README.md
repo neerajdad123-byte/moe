@@ -17,6 +17,7 @@ Container 34 GB; 18.6 GB of experts locked in RAM; ~1.6–1.8k int4 experts cach
 |---|---|
 | decode, no MTP | ~41 tok/s |
 | decode, MTP + q4 round graph | **51–58 tok/s** |
+| decode, MTP + deferred pairs (`MOEX_MTP_DEFER=1`, approximate, top-4 build) | **62–65 tok/s** |
 | draft acceptance | 75–83% (~2.4 tokens/round) |
 | TTFT, 256-token prompt | ~1.1 s |
 

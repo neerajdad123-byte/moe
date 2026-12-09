@@ -1215,9 +1215,13 @@ __global__ void route_export_k(const float* __restrict__ h, const int* __restric
     }
     for (int i = threadIdx.x; i < T * D; i += blockDim.x) h_out[i] = h[i];
     for (int i = threadIdx.x; i < n; i += blockDim.x) { idx_out[i] = idx[i]; w_out[i] = w[i]; }
-    __threadfence_system();
+    // The barrier orders every block thread's copies; one system-scope fence then publishes them before the flag
+    // (a block-wide __threadfence_system cost ~0.3 ms per layer on WDDM; this is the same release pattern, one thread).
     __syncthreads();
-    if (threadIdx.x == 0) *(volatile int*)flag = *seq;
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *(volatile int*)flag = *seq;
+    }
 }
 // Spins until the host's flag = 2 * seq + (1 if it wrote a CPU result), then out += y (y: mapped host memory).
 // Gives up after timeout_ns (a stalled host must not keep the GPU busy into a Windows TDR reset, 2 s): then y is not

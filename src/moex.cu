@@ -1985,11 +1985,11 @@ struct Engine {
                 // MOEX_MTP_DEFER=k: pairs at router rank >= k run during the next layer's GPU work (not the last layer)
                 char dpair[VT * TOPK] = {};
                 std::vector<CpuExperts::Job> djobs;
-                if (verify && mtp_defer > 0 && l + 1 < NL) {
+                if (verify && (mtp_defer > 0 || mtp_defer_all) && l + 1 < NL) {
                     for (auto& jb : jobs) {
                         CpuExperts::Job u{jb.q, jb.sc, {}, {}, {}}, dj{jb.q, jb.sc, {}, {}, {}};
                         for (size_t k = 0; k < jb.pids.size(); k++) {
-                            CpuExperts::Job& to = jb.pids[k] % TOPK >= mtp_defer ? dj : u;
+                            CpuExperts::Job& to = (mtp_defer_all || jb.pids[k] % TOPK >= mtp_defer) ? dj : u;
                             to.toks.push_back(jb.toks[k]); to.pids.push_back(jb.pids[k]); to.ws.push_back(jb.ws[k]);
                         }
                         for (int p : dj.pids) dpair[p] = 1;
@@ -2053,6 +2053,8 @@ struct Engine {
     // MOEX_MTP_DEFER=k (opt-in, approximate): the MTP round's CPU pairs at router rank >= k are computed during the next
     // layer's GPU work and enter the residual one layer late (as MOEX_DEFER in decode)
     int mtp_defer = getenv("MOEX_MTP_DEFER") ? atoi(getenv("MOEX_MTP_DEFER")) : 0;  // set_fast() switches it between prompts
+    // MOEX_MTP_DEFER_ALL=1: every CPU pair runs one layer late (the strongest overlap; approximate)
+    bool mtp_defer_all = getenv("MOEX_MTP_DEFER_ALL") && atoi(getenv("MOEX_MTP_DEFER_ALL")) != 0;
     // MOEX_FAST=w (default 0.05, 0 = off; approximate): a CPU miss at router rank >= FAST_RANK with routing weight < w is
     // skipped. 0.05 is the largest weight within the KL budget (+0.25e-3, top-1 unchanged; 0.1: +3.3e-3, -1.2 pt).
     static constexpr int FAST_RANK = 6;
@@ -2323,7 +2325,7 @@ struct Engine {
                 if (per[e].empty()) continue;
                 CpuExperts::Job u{eq[l * E + e], es[l * E + e], {}, {}, {}}, dj = u;
                 for (auto& pr : per[e]) {
-                    CpuExperts::Job& to = can_defer && pr.p % TOPK >= mtp_defer ? dj : u;
+                    CpuExperts::Job& to = can_defer && (mtp_defer_all || pr.p % TOPK >= mtp_defer) ? dj : u;
                     to.toks.push_back(pr.t); to.pids.push_back(pr.p); to.ws.push_back(pr.w);
                     if (&to == &u) cpu_pair[pr.p] = 1;
                 }

@@ -138,6 +138,38 @@ lever is a no-op on this laptop.
 tile. A multi-row int4 GEMV (`gemv_q4_multi`, weights read once for 3–8 rows) is now in. It is
 not enabled by default (no quantization in the low-KL path yet).
 
+## Round scheduling wins: deferred pairs, a lighter fence, 6 CPU threads (2026-12-09)
+
+Three measured changes to the MTP round, all token-identical where the math is unchanged:
+
+1. **MOEX_MTP_DEFER=1** (defer every pair at router rank >= 1, i.e. 75% of the CPU pairs, one layer): the CPU-miss
+   path leaves the critical path. Measured back to back, 192 tokens, loaded desktop: 62.7 / 62.1 tok/s vs
+   56.4 / 49.6 exact (layers 31.4-31.7 vs 36.3-41.8 ms) at the same 76-78% acceptance. Coherent, correct text over
+   256 tokens; KL is not measured (the deferral is the engine's known approximate path). Deferring *every* rank
+   (`MOEX_MTP_DEFER_ALL=1`) is worse (52.4 tok/s): the md work then runs on the same host thread that must service
+   the next layer's routing, so the host itself stalls.
+2. **Fence cost in route_export_k.** The kernel's block-wide `__threadfence_system()` measured ~0.3 ms/layer on
+   WDDM. It is now one system fence in thread 0 after a barrier (the release pattern); tokens are byte-identical.
+3. **6 CPU expert threads beat 8** once the pair work is deferred (65.5 vs 64.9 tok/s; layers 29.4 vs 31.6).
+   4 threads: 62.9.
+
+Best config measured: **65.5 tok/s**, 2.35 tokens/round, 78.5% acceptance, layers 29.4 ms + lm_head 2.8 + MTP 3.4.
+`MOEX_MTP_DEFER=1 MOEX_CPU_THREADS=6`, top-4 build with the round graph.
+
+### The round is launch-bound, not compute-bound (nsys, graph node tracing)
+
+Profiling one run with `--cuda-graph-trace=node` gives the true per-kernel picture. Per round the 40 layers are
+~1,500 kernel launches; their durations sum to ~17 ms, but the layer phase walls at ~29 ms. The per-kernel gaps
+(~8-12 ms/round) are the graph-node dispatch, and they are now the largest single item - bigger than the dense
+GEMVs (~9 ms), the GPU hit-experts (~4.7 ms: ~61 us per 0.52 MB expert, ~9 GB/s at the low parallelism of a layer's
+few hit experts), attention/DeltaNet/HC (~3.3 ms) and the remaining CPU wait (1.6 ms). The fence fix above is part of
+this (the export went from ~0.3 ms to 10 us/layer).
+
+Consequence: the next 100 tok/s attempt is **kernel fusion** (the HC pre/post chains are 9 launches each, twice a
+layer) and giving the hit-expert GEMV more blocks, not more quantization. The measured GPU work alone is ~17 ms, so
+a 2.4-token round could in principle reach ~23-24 ms (about 100 tok/s) only if almost all of the dispatch gap is
+removed; a 50% reduction gives ~80 tok/s.
+
 ## Top-2/top-3 and where the round's 40 ms goes (2026-12-09)
 
 Top-2 (very lossy, `MOEX_TOPK=2`): chain 2 - 55.0 tok/s, layers 30.2 ms, 2.02 tokens/round (acceptance fell to 64%),
