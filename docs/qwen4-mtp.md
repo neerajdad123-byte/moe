@@ -138,6 +138,29 @@ lever is a no-op on this laptop.
 tile. A multi-row int4 GEMV (`gemv_q4_multi`, weights read once for 3–8 rows) is now in. It is
 not enabled by default (no quantization in the low-KL path yet).
 
+## Top-2/top-3 and where the round's 40 ms goes (2026-12-09)
+
+Top-2 (very lossy, `MOEX_TOPK=2`): chain 2 - 55.0 tok/s, layers 30.2 ms, 2.02 tokens/round (acceptance fell to 64%),
+so it is not faster than top-4; the text degrades ("Mekes", "Bloemaf", phrase repetitions). Chains 4/8 at top-2
+collapse (17%/32% acceptance). Lower k cuts the CPU expert work but loses more acceptance than it saves.
+
+A measured budget of the best round (top-4, MTP chain 2, T=3; 47.9 ms/round at 47.8 tok/s in this loaded run):
+
+| term | ms/round | note |
+|---|---:|---|
+| GPU: dense + attention/DeltaNet/HC + hit experts + graph | 28.2 | weights read once for the 3 rows |
+| CPU expert misses, exposed | 12.6 | GPU spins on the host flag per layer |
+| lm_head (int6, 3 rows) | 2.6 | |
+| MTP layer + head | 3.4 | |
+| rollback + pick | 0.3 | |
+
+The round moves ~2.8 GB of weights; at the measured 188 GB/s that is 14.9 ms. The engine therefore runs at about
+**one third of the bandwidth roofline**, and the missing two thirds are exposed CPU-miss time plus per-layer latency,
+not memory. 100 tok/s with 2.4+ tokens/round needs a ~24 ms round, 1.6x the roofline (~62% of peak bandwidth): the CPU misses
+hidden behind the GPU and the per-layer handshake cost gone. That is a scheduling rework of the round (the misses
+are on the layer's critical path because layer l+1 needs layer l's complete MoE sum), not a configuration knob.
+`docs/qwen4-round-budget.svg` draws this budget.
+
 ## DFlash2 block drafter - ported and measured (2026-12-09)
 
 The public Qwen4 DFlash2 drafter (Apache-2.0, Q8_0 GGUF 411 MB) is now in the engine (`MOEX_DFLASH=<gguf>`), after
