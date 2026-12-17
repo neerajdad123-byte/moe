@@ -115,6 +115,9 @@ struct LayerW {
     Mat hc_a_di, hc_a_up, hc_f_di, hc_f_up, pl_key, pl_value;
     half *hc_a_norm = nullptr, *hc_f_norm = nullptr;
     half *pl_nk = nullptr, *pl_nq = nullptr, *pl_nc = nullptr, *pl_conv = nullptr;
+    // Qwen4 QSA indexer (attention layers): index_k_proj [IDX_D, D] and index_k_norm (F16), the raw-key ring and the
+    // pooled keys (kernels.cuh idx_pool_k)
+    half *ik_w = nullptr, *ik_n = nullptr, *ik_ring = nullptr, *ik_pool = nullptr;
 };
 
 struct Engine {
@@ -130,6 +133,7 @@ struct Engine {
     float *Hc = nullptr, *HNc = nullptr, *hmixc = nullptr, *hinjc_a = nullptr, *hinjc_f = nullptr, *hdnc = nullptr, *hupc = nullptr, *hdi_c = nullptr;
     float *Hm = nullptr, *Hcur = nullptr;  // MTP layer input / the active T-row stream buffer
     Mat mix_down, mix_up;
+    float* idx_kr = nullptr;  // QSA: raw indexer keys of the rows in flight [IDX_TMAX][IDX_D]
     half* mix_norm = nullptr;
     float *ple_emb = nullptr, *ple_emb_c = nullptr, *ple_keyv = nullptr, *ple_valv = nullptr, *ple_gatev = nullptr,
           *ple_gn = nullptr, *ple_convv = nullptr, *ple_state = nullptr, *ple_state_c = nullptr;
@@ -957,6 +961,14 @@ struct Engine {
                 w.qn = wup(a + "q_norm.weight", AHD);
                 w.kn = wup(a + "k_norm.weight", AHD);
                 w.kv = kv_alloc(AKV, ctx, kv_turbo);
+                if (q4 && C.has(a + "indexer.k_proj.weight")) {  // QSA indexer keys (not read yet: dense attention)
+                    w.ik_w = wup(a + "indexer.k_proj.weight", (int64_t)IDX_D * D);
+                    w.ik_n = wup(a + "indexer.k_norm.weight", IDX_D);
+                    CK(cudaMalloc(&w.ik_ring, (size_t)IDX_RING * IDX_D * 2)); CK(cudaMemset(w.ik_ring, 0, (size_t)IDX_RING * IDX_D * 2));
+                    const size_t nb = (size_t)(ctx + IDX_POOL) / IDX_POOL + 1;  // the MTP layer runs one position ahead
+                    CK(cudaMalloc(&w.ik_pool, nb * IDX_D * 2)); CK(cudaMemset(w.ik_pool, 0, nb * IDX_D * 2));
+                    if (!idx_kr) idx_kr = falloc((size_t)IDX_TMAX * IDX_D);
+                }
             } else {
                 std::string a = p + "linear_attn.";
                 w.dn_in = wmat({{a + "in_proj_qkv.weight", DC}, {a + "in_proj_z.weight", DVH * DNV},
@@ -1153,7 +1165,7 @@ struct Engine {
     // restores the latest checkpoint inside the unchanged prefix and reads only the rest.
     // MOEX_CKPT=N checkpoints kept (default 4, 0 = off); MOEX_CKPT_EVERY=N: one at the first chunk end past every
     // multiple of N prompt positions (default 8192), plus one before every prompt's last token (Session::generate).
-    struct Ckpt { int pos; std::vector<float> st; std::vector<float> ple; std::vector<int> hist; };
+    struct Ckpt { int pos; std::vector<float> st; std::vector<float> ple; std::vector<int> hist; std::vector<half> idx; };
     std::vector<Ckpt> ckpts;   // sorted by pos; each holds the state after positions [0, pos)
     std::vector<float> ckpt_spare;  // an evicted checkpoint's buffer, reused by the next save
     const int ckpt_max = getenv("MOEX_CKPT") ? std::max(0, atoi(getenv("MOEX_CKPT"))) : 4;
@@ -1174,6 +1186,19 @@ struct Engine {
             c.ple.resize((size_t)HCG * D * 9);
             CK(cudaMemcpyAsync(c.ple.data(), ple_state, c.ple.size() * 4, cudaMemcpyDeviceToHost, cs));
             c.hist = ple_hist;
+        }
+        // QSA: the raw indexer keys of the block pos is inside (its first pos % IDX_POOL members): later positions of an
+        // abandoned history may wrap the ring over them. Pooled keys of the blocks before need no copy (like K/V rows).
+        c.idx.clear();
+        if (const int nr = pos % IDX_POOL) {
+            const size_t slot = (size_t)((pos - nr) & (IDX_RING - 1)) * IDX_D;
+            size_t nl = 0, o = 0;
+            for (auto& w : L) nl += w.ik_ring != nullptr;
+            c.idx.resize(nl * nr * IDX_D);  // sized once: the copies below are asynchronous
+            for (auto& w : L) if (w.ik_ring) {
+                CK(cudaMemcpyAsync(c.idx.data() + o, w.ik_ring + slot, (size_t)nr * IDX_D * 2, cudaMemcpyDeviceToHost, cs));
+                o += (size_t)nr * IDX_D;
+            }
         }
         CK(cudaStreamSynchronize(cs));
         auto it = std::lower_bound(ckpts.begin(), ckpts.end(), pos, [](const Ckpt& a, int p) { return a.pos < p; });
@@ -1203,6 +1228,14 @@ struct Engine {
         if (q4 && c.ple.size() == (size_t)HCG * D * 9) {
             CK(cudaMemcpyAsync(ple_state, c.ple.data(), c.ple.size() * 4, cudaMemcpyHostToDevice, cs));
             ple_hist = c.hist;
+        }
+        if (const int nr = c.pos % IDX_POOL) {
+            const size_t slot = (size_t)((c.pos - nr) & (IDX_RING - 1)) * IDX_D;
+            size_t o = 0;
+            for (auto& w : L) if (w.ik_ring && o + (size_t)nr * IDX_D <= c.idx.size()) {
+                CK(cudaMemcpyAsync(w.ik_ring + slot, c.idx.data() + o, (size_t)nr * IDX_D * 2, cudaMemcpyHostToDevice, cs));
+                o += (size_t)nr * IDX_D;
+            }
         }
         recent.clear(); ngram.reset();
         for (int i = ngram.nmin ? 0 : std::max(0, c.pos - (int)TokList::N); i < c.pos; i++) note(toks[i]);
@@ -1320,6 +1353,36 @@ struct Engine {
         ple_add_k<<<dim3((HCG * D + 255) / 256, T), 256, 0, cs>>>(Hcur, ple_keyc, ple_convc, HCG, D, T);
     }
 
+    // MOEX_QSA_DUMP=file (debug): after each prompt, the pooled indexer keys of the complete blocks before position npos,
+    // to compare with llama.cpp's indexer_k: "QSAK", int32 layers, blocks, dim, the layers' indices, then fp16
+    // [layers][blocks][dim]. The main model's layers only (the MTP layer runs one position ahead).
+    void qsa_dump(int npos) {
+        const char* f = getenv("MOEX_QSA_DUMP");
+        if (!f) return;
+        std::vector<int> ls;
+        for (int l = 0; l < NL; l++) if (L[l].ik_pool) ls.push_back(l);
+        const int nb = npos / IDX_POOL;
+        std::vector<half> h((size_t)ls.size() * nb * IDX_D);
+        CK(cudaStreamSynchronize(cs));
+        for (size_t i = 0; i < ls.size(); i++)
+            CK(cudaMemcpy(h.data() + i * nb * IDX_D, L[ls[i]].ik_pool, (size_t)nb * IDX_D * 2, cudaMemcpyDeviceToHost));
+        FILE* fo = fopen(f, "wb");
+        if (!fo) { fprintf(stderr, "cannot write %s\n", f); return; }
+        const int hd[3] = {(int)ls.size(), nb, IDX_D};
+        fwrite("QSAK", 1, 4, fo); fwrite(hd, 4, 3, fo); fwrite(ls.data(), 4, ls.size(), fo); fwrite(h.data(), 2, h.size(), fo);
+        fclose(fo);
+        fprintf(stderr, "[qsa] %zu layers x %d blocks of pooled indexer keys -> %s\n", ls.size(), nb, f);
+    }
+
+    // QSA indexer keys of T rows of block input x at positions *pos_d.. (raw keys to the ring, pooled keys of the
+    // blocks they close). A block is pooled when its last member is processed and always overwritten: rows an MTP
+    // round rejects are processed again before their block can close, so a rejected token never stays pooled.
+    void idx_rows(const LayerW& w, const float* x, int T) {
+        if (T > IDX_TMAX) { fprintf(stderr, "idx_rows: %d rows > %d\n", T, IDX_TMAX); exit(1); }
+        gemv_f16(w.ik_w, x, idx_kr, D, IDX_D, cs, T);
+        idx_keys(idx_kr, w.ik_n, w.ik_ring, w.ik_pool, pos_d, T, ROT, THETA, EPS, cs);
+    }
+
     // resident experts and the shared expert. Host-independent, so it is captured once as a CUDA graph:
     // ~18 launches at ~7 us each on WDDM become one graph launch.
     void enqueue_layer(int l, bool full = false) {
@@ -1328,6 +1391,7 @@ struct Engine {
             if (l == 1 && !getenv("MOEX_Q4_NOPLE")) ple_add_decode(w);
             hc_pre(w.hc_a_di, w.hc_a_up, w.hc_a_norm, H, HN, hdi, hup, hmix, 1);
             if (is_attn(l)) {
+                if (w.ik_w) idx_rows(w, hmix, 1);
                 gemv(w.attn_qkv, hmix, q, D, AH * 2 * AHD + 2 * AKV * AHD, cs);
                 attn_decode(q, k, v, w.qn, w.kn, qo, w.kv, ag, AH, AKV, pos_d, ctx, ROT, THETA, EPS, 1, 0, cs, apart, ASPLIT);
                 gemv(w.o, ag, tmp, AH * AHD, D, cs);
@@ -1686,6 +1750,7 @@ struct Engine {
                 }
             }
             if (!quiet) fprintf(stderr, "[prefill] %d tok in %.2f s = %.1f tok/s (Qwen4 chunk %d)\n", n, now() - pt0, n / (now() - pt0), QCH);
+            qsa_dump(pos0 + n);
             return follow >= 0 ? follow : next;
         }
         const int LQ = AH * 2 * AHD + 2 * AKV * AHD, LB = DC + DVH * DNV + 2 * DVH;
@@ -1764,6 +1829,7 @@ struct Engine {
         if (l == 1) ple_add_rows(w, T, verify);
         hc_pre_rows(w.hc_a_di, w.hc_a_up, w.hc_a_norm, Hcur, hmixc, hinjc_a, T);
         if (is_attn(l)) {
+            if (w.ik_w) idx_rows(w, hmixc, T);
             gemm(w.attn_qkv, hmixc, qkvc, T, D, LQ, cs);
             attn_decode(qkvc, qkvc + AH * 2 * AHD, qkvc + AH * 2 * AHD + AKV * AHD, w.qn, w.kn, qoc, w.kv, agc,
                         AH, AKV, pos_d, ctx, ROT, THETA, EPS, T, LQ, cs, verify ? apart : nullptr, verify ? ASPLIT : 1);

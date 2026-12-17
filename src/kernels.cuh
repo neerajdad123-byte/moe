@@ -1374,6 +1374,49 @@ __device__ __forceinline__ int tq_quant(float x, float* sh, float& norm_out) {
     return idx;
 }
 
+// ---- QSA indexer keys (Qwen4) ----
+// Qwen4's sparse attention scores blocks of IDX_POOL cells by one pooled indexer key each (llama.cpp qwen4exp):
+// the mean of the block's raw keys (index_k_proj . block input), RMS-normed with index_k_norm (1 + w) and rotated
+// to the position of the block's first member (RoPE as the attention: rot dims, rotate-half). A block is visible
+// from its last member on. Raw keys live in a ring (pos % IDX_RING, fp16 like llama.cpp's indexer cache); the pooled
+// keys in kpool[pos / IDX_POOL]. Positions come from *pos_d, so the kernel can be captured in a CUDA graph.
+constexpr int IDX_D = 128, IDX_POOL = 4, IDX_RING = 1024, IDX_TMAX = 512;
+// T rows at positions *pos_d + t: each row's raw key (kr, fp32 [T][IDX_D]) goes to the ring; a row that closes a block
+// (pos % IDX_POOL == IDX_POOL - 1) pools it. Members inside this launch are read from kr (other blocks write their
+// ring rows concurrently), earlier ones from the ring; T + IDX_POOL <= IDX_RING keeps the two apart.
+__global__ void idx_pool_k(const float* __restrict__ kr, const half* __restrict__ kn, half* __restrict__ ring,
+                           half* __restrict__ kpool, const int* __restrict__ pos_d, int rot, float theta, float eps) {
+    if (g_skip) return;
+    __shared__ float t[IDX_D];
+    const int r = blockIdx.x, d = threadIdx.x, p0 = *pos_d, pos = p0 + r;
+    const float x = kr[(size_t)r * IDX_D + d];
+    ring[(size_t)(pos & (IDX_RING - 1)) * IDX_D + d] = __float2half(x);
+    if ((pos & (IDX_POOL - 1)) != IDX_POOL - 1) return;  // uniform per block: the whole block leaves together
+    const int first = pos - (IDX_POOL - 1);
+    float s = 0.f;
+    for (int m = first; m <= pos; m++)  // the cache's fp16 values, in the launch's own rows too
+        s += m >= p0 ? __half2float(__float2half(kr[(size_t)(m - p0) * IDX_D + d]))
+                     : __half2float(ring[(size_t)(m & (IDX_RING - 1)) * IDX_D + d]);
+    s *= 1.f / IDX_POOL;
+    const float rn = rsqrtf(block_sum(s * s) / IDX_D + eps);
+    float y = s * rn * (1.f + __half2float(kn[d]));
+    t[d] = y;
+    __syncthreads();
+    const int h2 = rot / 2;
+    if (d < rot) {
+        const int j = d < h2 ? d : d - h2;
+        const float ang = (float)first * powf(theta, -2.f * j / rot);
+        const float cs = cosf(ang), sn = sinf(ang);
+        y = d < h2 ? t[d] * cs - t[d + h2] * sn : t[d] * cs + t[d - h2] * sn;
+    }
+    kpool[(size_t)(pos / IDX_POOL) * IDX_D + d] = __float2half(y);
+}
+
+inline void idx_keys(const float* kr, const half* kn, half* ring, half* kpool, const int* pos_d, int T, int rot,
+                     float theta, float eps, cudaStream_t st) {
+    idx_pool_k<<<T, IDX_D, 0, st>>>(kr, kn, ring, kpool, pos_d, rot, theta, eps);
+}
+
 __global__ void qk_norm_rope_k(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
                                const half* __restrict__ qn, const half* __restrict__ kn,
                                float* __restrict__ qo, KVCache kv,
