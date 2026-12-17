@@ -1187,18 +1187,19 @@ struct Engine {
             CK(cudaMemcpyAsync(c.ple.data(), ple_state, c.ple.size() * 4, cudaMemcpyDeviceToHost, cs));
             c.hist = ple_hist;
         }
-        // QSA: the raw indexer keys of the block pos is inside (its first pos % IDX_POOL members): later positions of an
-        // abandoned history may wrap the ring over them. Pooled keys of the blocks before need no copy (like K/V rows).
+        // QSA: the raw indexer keys of the last IDX_POOL positions up to pos: the main layers' partial block
+        // [pos & ~3, pos) and the MTP layer's, which runs one position ahead (pos included). Later positions of an
+        // abandoned history may wrap the ring over them. Pooled keys of complete blocks need no copy (like K/V rows).
         c.idx.clear();
-        if (const int nr = pos % IDX_POOL) {
-            const size_t slot = (size_t)((pos - nr) & (IDX_RING - 1)) * IDX_D;
+        {
             size_t nl = 0, o = 0;
             for (auto& w : L) nl += w.ik_ring != nullptr;
-            c.idx.resize(nl * nr * IDX_D);  // sized once: the copies below are asynchronous
-            for (auto& w : L) if (w.ik_ring) {
-                CK(cudaMemcpyAsync(c.idx.data() + o, w.ik_ring + slot, (size_t)nr * IDX_D * 2, cudaMemcpyDeviceToHost, cs));
-                o += (size_t)nr * IDX_D;
-            }
+            c.idx.resize(nl * IDX_POOL * IDX_D);  // sized once: the copies below are asynchronous
+            for (auto& w : L) if (w.ik_ring)
+                for (int r = 0; r < IDX_POOL; r++, o += IDX_D) {
+                    const int q = pos - (IDX_POOL - 1) + r;
+                    if (q >= 0) CK(cudaMemcpyAsync(c.idx.data() + o, w.ik_ring + (size_t)(q & (IDX_RING - 1)) * IDX_D, IDX_D * 2, cudaMemcpyDeviceToHost, cs));
+                }
         }
         CK(cudaStreamSynchronize(cs));
         auto it = std::lower_bound(ckpts.begin(), ckpts.end(), pos, [](const Ckpt& a, int p) { return a.pos < p; });
@@ -1229,13 +1230,13 @@ struct Engine {
             CK(cudaMemcpyAsync(ple_state, c.ple.data(), c.ple.size() * 4, cudaMemcpyHostToDevice, cs));
             ple_hist = c.hist;
         }
-        if (const int nr = c.pos % IDX_POOL) {
-            const size_t slot = (size_t)((c.pos - nr) & (IDX_RING - 1)) * IDX_D;
+        {
             size_t o = 0;
-            for (auto& w : L) if (w.ik_ring && o + (size_t)nr * IDX_D <= c.idx.size()) {
-                CK(cudaMemcpyAsync(w.ik_ring + slot, c.idx.data() + o, (size_t)nr * IDX_D * 2, cudaMemcpyHostToDevice, cs));
-                o += (size_t)nr * IDX_D;
-            }
+            for (auto& w : L) if (w.ik_ring && o + (size_t)IDX_POOL * IDX_D <= c.idx.size())
+                for (int r = 0; r < IDX_POOL; r++, o += IDX_D) {
+                    const int q = c.pos - (IDX_POOL - 1) + r;
+                    if (q >= 0) CK(cudaMemcpyAsync(w.ik_ring + (size_t)(q & (IDX_RING - 1)) * IDX_D, c.idx.data() + o, IDX_D * 2, cudaMemcpyHostToDevice, cs));
+                }
         }
         recent.clear(); ngram.reset();
         for (int i = ngram.nmin ? 0 : std::max(0, c.pos - (int)TokList::N); i < c.pos; i++) note(toks[i]);
