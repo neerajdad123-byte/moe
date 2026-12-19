@@ -1231,8 +1231,13 @@ struct Engine {
             ple_hist = c.hist;
         }
         {
-            size_t o = 0;
-            for (auto& w : L) if (w.ik_ring && o + (size_t)IDX_POOL * IDX_D <= c.idx.size())
+            size_t nl = 0, o = 0;
+            for (auto& w : L) nl += w.ik_ring != nullptr;
+            if (c.idx.size() != nl * IDX_POOL * IDX_D) {  // a partial copy would leave stale raw keys: refuse it
+                fprintf(stderr, "[ckpt] checkpoint at %d holds %zu QSA indexer values, expected %zu\n", c.pos, c.idx.size(), nl * IDX_POOL * IDX_D);
+                exit(1);
+            }
+            for (auto& w : L) if (w.ik_ring)
                 for (int r = 0; r < IDX_POOL; r++, o += IDX_D) {
                     const int q = c.pos - (IDX_POOL - 1) + r;
                     if (q >= 0) CK(cudaMemcpyAsync(w.ik_ring + (size_t)(q & (IDX_RING - 1)) * IDX_D, c.idx.data() + o, IDX_D * 2, cudaMemcpyHostToDevice, cs));
@@ -1356,22 +1361,23 @@ struct Engine {
 
     // MOEX_QSA_DUMP=file (debug): after each prompt, the pooled indexer keys of the complete blocks before position npos,
     // to compare with llama.cpp's indexer_k: "QSAK", int32 layers, blocks, dim, the layers' indices, then fp16
-    // [layers][blocks][dim]. The main model's layers only (the MTP layer runs one position ahead).
+    // [layers][blocks][dim]. Every indexer layer, the MTP layer (NL) last when loaded (it runs one position ahead).
     void qsa_dump(int npos) {
         const char* f = getenv("MOEX_QSA_DUMP");
         if (!f) return;
         std::vector<int> ls;
-        for (int l = 0; l < NL; l++) if (L[l].ik_pool) ls.push_back(l);
+        for (int l = 0; l < (int)L.size(); l++) if (L[l].ik_pool) ls.push_back(l);
         const int nb = npos / IDX_POOL;
         std::vector<half> h((size_t)ls.size() * nb * IDX_D);
         CK(cudaStreamSynchronize(cs));
         for (size_t i = 0; i < ls.size(); i++)
             CK(cudaMemcpy(h.data() + i * nb * IDX_D, L[ls[i]].ik_pool, (size_t)nb * IDX_D * 2, cudaMemcpyDeviceToHost));
         FILE* fo = fopen(f, "wb");
-        if (!fo) { fprintf(stderr, "cannot write %s\n", f); return; }
+        if (!fo) { fprintf(stderr, "[qsa] cannot write %s\n", f); return; }
         const int hd[3] = {(int)ls.size(), nb, IDX_D};
-        fwrite("QSAK", 1, 4, fo); fwrite(hd, 4, 3, fo); fwrite(ls.data(), 4, ls.size(), fo); fwrite(h.data(), 2, h.size(), fo);
-        fclose(fo);
+        const bool ok = fwrite("QSAK", 1, 4, fo) == 4 && fwrite(hd, 4, 3, fo) == 3 && fwrite(ls.data(), 4, ls.size(), fo) == ls.size() &&
+                        fwrite(h.data(), 2, h.size(), fo) == h.size();
+        if (fclose(fo) != 0 || !ok) { fprintf(stderr, "[qsa] writing %s failed: the dump is incomplete\n", f); remove(f); return; }
         fprintf(stderr, "[qsa] %zu layers x %d blocks of pooled indexer keys -> %s\n", ls.size(), nb, f);
     }
 
