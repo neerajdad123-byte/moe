@@ -1412,6 +1412,128 @@ __global__ void idx_pool_k(const float* __restrict__ kr, const half* __restrict_
     kpool[(size_t)(pos / IDX_POOL) * IDX_D + d] = __float2half(y);
 }
 
+// ---- QSA selection (Qwen4) ----
+// Each token attends to the IDX_TOP blocks with the highest indexer score among the visible (complete) ones, plus the
+// open block's cells up to itself (the tail): <= IDX_SELMAX cells, as llama.cpp qwen4exp. With <= IDX_TOP visible
+// blocks that is every cell, and the selection says so with a count of -1 (dense: the attention keeps its own loop).
+constexpr int IDX_H = 4, IDX_TOP = 512, IDX_SELMAX = IDX_TOP * IDX_POOL + IDX_POOL, IDX_SROWS = 32;
+// The indexer queries of T rows: qr = index_q_proj . x ([T][IDX_H * IDX_D]), RMS norm per head with (1 + qn), RoPE at
+// the row's position. Grid (IDX_H, T), IDX_D threads.
+__global__ void idx_q_k(const float* __restrict__ qr, const half* __restrict__ qn, float* __restrict__ q,
+                        const int* __restrict__ pos_d, int rot, float theta, float eps) {
+    if (g_skip) return;
+    __shared__ float t[IDX_D];
+    const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x, pos = *pos_d + r;
+    const size_t o = ((size_t)r * IDX_H + h) * IDX_D;
+    float x = qr[o + d];
+    x = x * rsqrtf(block_sum(x * x) / IDX_D + eps) * (1.f + __half2float(qn[d]));
+    t[d] = x;
+    __syncthreads();
+    const int h2 = rot / 2;
+    if (d < rot) {
+        const int j = d < h2 ? d : d - h2;
+        const float ang = (float)pos * powf(theta, -2.f * j / rot);
+        const float cs = cosf(ang), sn = sinf(ang);
+        x = d < h2 ? t[d] * cs - t[d + h2] * sn : t[d] * cs + t[d - h2] * sn;
+    }
+    q[o + d] = x;
+}
+// Block scores of rows r0 .. r0 + gridDim.y - 1: sc[r - r0][b] = sum_h max(0, q_h . kpool[b]) / sqrt(IDX_D) for the
+// visible blocks b < (pos + 1) / IDX_POOL. One thread per block; the row's 4 queries in shared memory.
+__global__ void idx_score_k(const float* __restrict__ q, const half* __restrict__ kpool, float* __restrict__ sc,
+                            const int* __restrict__ pos_d, int r0, int ld) {
+    if (g_skip) return;
+    __shared__ __align__(16) float qs[IDX_H * IDX_D];
+    const int r = r0 + blockIdx.y, nv = (*pos_d + r + 1) / IDX_POOL, b = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((int)(blockIdx.x * blockDim.x) >= nv) return;  // uniform: the whole block is past the visible ones
+    for (int i = threadIdx.x; i < IDX_H * IDX_D; i += blockDim.x) qs[i] = q[(size_t)r * IDX_H * IDX_D + i];
+    __syncthreads();
+    if (b >= nv) return;
+    const uint4* kr = reinterpret_cast<const uint4*>(kpool + (size_t)b * IDX_D);
+    float a[IDX_H] = {};
+    for (int c = 0; c < IDX_D / 8; c++) {
+        const uint4 u = kr[c];
+        const half2* hp = reinterpret_cast<const half2*>(&u);
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float2 k = __half22float2(hp[j]);
+#pragma unroll
+            for (int h = 0; h < IDX_H; h++) a[h] += k.x * qs[h * IDX_D + c * 8 + 2 * j] + k.y * qs[h * IDX_D + c * 8 + 2 * j + 1];
+        }
+    }
+    float s = 0.f;
+#pragma unroll
+    for (int h = 0; h < IDX_H; h++) s += fmaxf(a[h], 0.f);
+    sc[(size_t)blockIdx.y * ld + b] = s * rsqrtf((float)IDX_D);
+}
+// exclusive prefix sum over the block (blockDim.x = 1024); *tot = the block's total
+__device__ __forceinline__ int block_excl_scan(int v, int* sh, int* tot) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    int x = v;
+    for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+    __syncthreads();
+    if (lane == 31) sh[w] = x;
+    __syncthreads();
+    if (w == 0) {
+        int y = lane < (int)(blockDim.x >> 5) ? sh[lane] : 0;
+        for (int o = 1; o < 32; o <<= 1) { const int z = __shfl_up_sync(0xffffffffu, y, o); if (lane >= o) y += z; }
+        sh[lane] = y;  // inclusive per warp
+    }
+    __syncthreads();
+    const int base = w ? sh[w - 1] : 0;
+    *tot = sh[(blockDim.x >> 5) - 1];
+    return base + x - v;
+}
+// The selection of rows r0 .. r0 + gridDim.x - 1 from their scores: the cells of the top IDX_TOP blocks (ties: the
+// lower block index), ascending, then the tail. sel[r][..], seln[r] = count, or -1 when every cell is selected.
+// Scores are sums of ReLUs (>= 0), so their float bits order like unsigned integers: a 4-pass radix select (8 bits
+// per pass) finds the IDX_TOP-th largest. blockDim.x = 1024.
+__global__ void __launch_bounds__(1024) idx_select_k(const float* __restrict__ sc, int* __restrict__ sel, int* __restrict__ seln,
+                                                     const int* __restrict__ pos_d, int r0, int ld) {
+    if (g_skip) return;
+    __shared__ int hist[256], sh[32], s_bin, s_above;
+    const int r = r0 + blockIdx.x, pos = *pos_d + r, nv = (pos + 1) / IDX_POOL, tid = threadIdx.x;
+    if (nv <= IDX_TOP) { if (tid == 0) seln[r] = -1; return; }
+    const uint32_t* key = reinterpret_cast<const uint32_t*>(sc + (size_t)blockIdx.x * ld);
+    uint32_t prefix = 0, mask = 0;
+    int want = IDX_TOP;  // how many still to take among keys matching prefix/mask
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (int b = tid; b < nv; b += blockDim.x) {
+            const uint32_t k = key[b];
+            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255], 1);
+        }
+        __syncthreads();
+        if (tid == 0) {  // the bin holding the want-th largest, scanning from the top
+            int acc = 0, bin = 255;
+            for (; bin > 0; bin--) { if (acc + hist[bin] >= want) break; acc += hist[bin]; }
+            s_bin = bin; s_above = acc;
+        }
+        __syncthreads();
+        want -= s_above;
+        prefix |= (uint32_t)s_bin << shift; mask |= 255u << shift;
+        __syncthreads();
+    }
+    const uint32_t thr = prefix;  // the IDX_TOP-th largest key; take every key > thr and the first `want` equal ones
+    int* out = sel + (size_t)r * IDX_SELMAX;
+    int taken = 0, ties = 0, tot;
+    for (int c0 = 0; c0 < nv; c0 += blockDim.x) {
+        const int b = c0 + tid;
+        const uint32_t k = b < nv ? key[b] : 0;
+        const int eq = b < nv && k == thr;
+        const int trank = ties + block_excl_scan(eq, sh, &tot);
+        ties += tot;
+        const int take = b < nv && (k > thr || (eq && trank < want));
+        const int at = taken + block_excl_scan(take, sh, &tot);
+        if (take) for (int j = 0; j < IDX_POOL; j++) out[at * IDX_POOL + j] = b * IDX_POOL + j;
+        taken += tot;
+    }
+    const int t0 = pos - pos % IDX_POOL, nt = pos % IDX_POOL == IDX_POOL - 1 ? 0 : pos - t0 + 1;  // the open block
+    if (tid < nt) out[taken * IDX_POOL + tid] = t0 + tid;
+    if (tid == 0) seln[r] = taken * IDX_POOL + nt;
+}
+
 inline void idx_keys(const float* kr, const half* kn, half* ring, half* kpool, const int* pos_d, int T, int rot,
                      float theta, float eps, cudaStream_t st) {
     idx_pool_k<<<T, IDX_D, 0, st>>>(kr, kn, ring, kpool, pos_d, rot, theta, eps);
@@ -1977,13 +2099,18 @@ __global__ void turbo_out_k(float* __restrict__ out, const float* __restrict__ q
 // all 8 heads, warp h runs head h's online softmax, thread d accumulates dim d of P.V for all 8 heads. Writes the same
 // partials {m, l, acc[HD]} as attn_decode_k (merged by attn_combine_k). Needs H / KV == GQ.
 constexpr int GQ = 8, GT = 256;
+// sel / seln (QSA, optional): token tok attends to the cells sel[tok * IDX_SELMAX ..][0, seln[tok]) instead of 0 .. pos;
+// seln[tok] = -1 keeps 0 .. pos (and the arithmetic of the dense path).
 __global__ void __launch_bounds__(256) attn_gqa_k(const float* __restrict__ qo, KVCache kv, int H, int KV,
-                                                  const int* __restrict__ pos_d, int max_t, float* __restrict__ part) {
+                                                  const int* __restrict__ pos_d, int max_t, float* __restrict__ part,
+                                                  const int* __restrict__ sel = nullptr, const int* __restrict__ seln = nullptr) {
     __shared__ __align__(16) float qs[GQ][AHD];  // the group's queries
     __shared__ __align__(16) float ps[GT][GQ];   // scores, then probabilities * V scale, [key][head]
     __shared__ float cs[GQ], ms[GQ], ls[GQ];
     __shared__ float c4[16], c3[8];  // turbo: the centroid values
-    const int tok = blockIdx.y, T = *pos_d + tok + 1, ns = gridDim.z, L = (T + ns - 1) / ns;
+    const int nsel = sel ? seln[blockIdx.y] : -1;
+    const int* cl = nsel >= 0 ? sel + (size_t)blockIdx.y * IDX_SELMAX : nullptr;  // the cells, or 0 .. pos
+    const int tok = blockIdx.y, T = cl ? nsel : *pos_d + tok + 1, ns = gridDim.z, L = (T + ns - 1) / ns;
     const int lo = blockIdx.z * L, hi = min(T, lo + L), kvh = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
     for (int h = 0; h < GQ; h++) qs[h][tid] = qo[((size_t)tok * H + kvh * GQ + h) * AHD + tid];
     if (tid < 16) c4[tid] = TQ_I4[tid] * TQ_K4;
@@ -1998,7 +2125,7 @@ __global__ void __launch_bounds__(256) attn_gqa_k(const float* __restrict__ qo, 
     for (int t0 = lo; t0 < hi; t0 += GT) {
         const int n = min(GT, hi - t0);
         if (tid < n && tb) {  // turbo K: per half, the nibbles' centroids against the 8 queries, times the half's norm
-            const size_t row = (size_t)kvh * max_t + t0 + tid;
+            const size_t row = (size_t)kvh * max_t + (cl ? cl[t0 + tid] : t0 + tid);
             const uint4* kr = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(kv.k) + row * TQ_KB);
             float s[GQ] = {};
             for (int hb = 0; hb < 2; hb++) {
@@ -2027,7 +2154,7 @@ __global__ void __launch_bounds__(256) attn_gqa_k(const float* __restrict__ qo, 
             const float sc = scale;
             for (int h = 0; h < GQ; h++) ps[tid][h] = s[h] * sc;
         } else if (tid < n) {
-            const uint4* kr = reinterpret_cast<const uint4*>(K + (size_t)(t0 + tid) * AHD);
+            const uint4* kr = reinterpret_cast<const uint4*>(K + (size_t)(cl ? cl[t0 + tid] : t0 + tid) * AHD);
             float s[GQ] = {};
             for (int c = 0; c < AHD / 16; c++) {
                 const uint4 u = kr[c];
@@ -2040,7 +2167,7 @@ __global__ void __launch_bounds__(256) attn_gqa_k(const float* __restrict__ qo, 
                         s[h] += b[j] * qv.x + b[j + 1] * qv.y + b[j + 2] * qv.z + b[j + 3] * qv.w;
                     }
             }
-            const float sc = Ks[t0 + tid] * scale;
+            const float sc = Ks[cl ? cl[t0 + tid] : t0 + tid] * scale;
             for (int h = 0; h < GQ; h++) ps[tid][h] = s[h] * sc;
         }
         __syncthreads();
@@ -2050,7 +2177,7 @@ __global__ void __launch_bounds__(256) attn_gqa_k(const float* __restrict__ qo, 
             for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
             const float mn = fmaxf(m, mx), c = __expf(m - mn);  // m = -inf on the first tile: c = 0
             float sum = 0.f;
-            for (int i = lane; i < n; i += 32) { const float e = __expf(ps[i][wid] - mn); sum += e; ps[i][wid] = tb ? e : e * Vs[t0 + i]; }
+            for (int i = lane; i < n; i += 32) { const float e = __expf(ps[i][wid] - mn); sum += e; ps[i][wid] = tb ? e : e * Vs[cl ? cl[t0 + i] : t0 + i]; }
             l = l * c + warp_sum(sum);
             m = mn;
             if (lane == 0) cs[wid] = c;
@@ -2058,11 +2185,11 @@ __global__ void __launch_bounds__(256) attn_gqa_k(const float* __restrict__ qo, 
         __syncthreads();
 #pragma unroll
         for (int h = 0; h < GQ; h++) acc[h] *= cs[h];
-        const uint8_t* Vt = reinterpret_cast<const uint8_t*>(kv.v) + ((size_t)kvh * max_t + t0) * TQ_VB;
-        const float* vn = kv.vs + ((size_t)kvh * max_t + t0) * 2 + (tid >> 7);
         for (int i = 0; i < n; i++) {
-            const uint8_t* r = Vt + (size_t)i * TQ_VB;
-            const float v = tb ? c3[((r[vq] >> vsh) & 3) | (((r[vg] >> vgb) & 1) << 2)] * vn[(size_t)i * 2] : (float)V[(size_t)(t0 + i) * AHD + tid];
+            const size_t ci = cl ? cl[t0 + i] : t0 + i;
+            const uint8_t* r = reinterpret_cast<const uint8_t*>(kv.v) + ((size_t)kvh * max_t + ci) * TQ_VB;
+            const float* vn = kv.vs + ((size_t)kvh * max_t + ci) * 2 + (tid >> 7);
+            const float v = tb ? c3[((r[vq] >> vsh) & 3) | (((r[vg] >> vgb) & 1) << 2)] * vn[0] : (float)V[ci * AHD + tid];
             const float4 p0 = *reinterpret_cast<const float4*>(&ps[i][0]), p1 = *reinterpret_cast<const float4*>(&ps[i][4]);
             acc[0] += p0.x * v; acc[1] += p0.y * v; acc[2] += p0.z * v; acc[3] += p0.w * v;
             acc[4] += p1.x * v; acc[5] += p1.y * v; acc[6] += p1.z * v; acc[7] += p1.w * v;
@@ -2096,6 +2223,19 @@ inline void attn_decode(const float* q, const float* k, const float* v, const ha
         attn_decode_k<<<dim3(H, T, ns), AHD, 0, st>>>(qo, gate, kv, out, H, KV, pos_d, max_t, ld, part);
         if (ns > 1) attn_combine_k<<<dim3(H, T), AHD, 0, st>>>(part, gate, out, H, ns, ld);
     }
+    if (kv.turbo) turbo_out_k<<<dim3(H, T), AHD, 0, st>>>(out, q, H, ld);
+}
+
+// QSA attention (Qwen4): T rows over their selected cells (sel / seln from idx_select_k; -1 = all), ns splits.
+// part = T * H * ns * (AHD + 2) floats.
+inline void attn_sel(const float* q, const float* k, const float* v, const half* qn, const half* kn,
+                     float* qo, KVCache kv, float* out, int H, int KV, const int* pos_d, int max_t,
+                     int rot, float theta, float eps, int T, int ld, cudaStream_t st, float* part, int ns,
+                     const int* sel, const int* seln) {
+    qk_norm_rope_k<<<dim3(H + KV, T), AHD, 0, st>>>(q, k, v, qn, kn, qo, kv, H, KV, pos_d, max_t, rot, theta, eps, ld);
+    const float* gate = kv.turbo ? nullptr : q;
+    attn_gqa_k<<<dim3(KV, T, ns), GT, 0, st>>>(qo, kv, H, KV, pos_d, max_t, part, sel, seln);
+    attn_combine_k<<<dim3(H, T), AHD, 0, st>>>(part, gate, out, H, ns, ld);
     if (kv.turbo) turbo_out_k<<<dim3(H, T), AHD, 0, st>>>(out, q, H, ld);
 }
 

@@ -76,3 +76,32 @@ $env:MOEX_MTP_DEFER="1"; $env:MOEX_CPU_THREADS="6"
 
 That measured 65.5-66.1 tok/s (2.35 tokens/round, coherent text); the strict default is 51-58 tok/s.
 Tuning log, profiling and caveats: [`docs/qwen4-mtp.md`](docs/qwen4-mtp.md).
+
+### Longer context: QSA (no MTP yet)
+
+Qwen4's sparse attention (QSA) is implemented for decode and prefill: each token attends to the 512 blocks of 4 cells
+with the highest indexer score plus its own open block, as llama.cpp's `qwen4exp`. It turns on by itself when `--ctx`
+is above 2048 **and MTP is off**; with MTP, the context stays clamped to 2048 for now. Below 2049 cells every block is
+selected, so the output is the dense path's.
+
+```powershell
+$env:MOEX_FAST="0"
+.\moex.exe serve --model .\q4-moex-mtp --no-mtp --ctx 65536
+```
+
+Measured on an RTX 4050 Laptop 6 GB with **16 GB RAM** (low-RAM mode: experts partly read from the SSD), `MOEX_FAST=0`,
+no MTP, a 128-token decode after the prompt:
+
+| context | KV cache | expert slots | prefill | decode |
+|---|---|---|---|---|
+| 1,500 (`--ctx 2048`, dense) | 20 MB | 1,699 | 110 tok/s | 29.2 tok/s |
+| 4,000 | 45 MB | 1,636 | 164 tok/s | 28.2 tok/s |
+| 8,000 | 84 MB | 1,611 | 164 tok/s | 27.3 tok/s |
+| 16,000 | 164 MB | 1,562 | 168 tok/s | 26.6 tok/s |
+| 32,000 | 322 MB | 1,486 | 156 tok/s | 25.4 tok/s |
+| 64,000 | 640 MB | 1,286 | 149 tok/s | 24.8 tok/s |
+
+QSA's own buffers take ~50 MB (~3 MB per attention layer plus ~20 MB shared); the KV cache grows ~10 MB per 1,000
+tokens. Three needles at 5 %, 50 % and 92 % of a 36,546-token prompt (`--ctx 65536`) were all retrieved.
+Debug: `MOEX_QSA_DENSE=1` attends to every cell through the same kernels, `MOEX_QSA_DUMP=file` writes the pooled
+indexer keys and `MOEX_QSA_SELDUMP=file MOEX_QSA_SELPOS=p1,p2` the selected blocks after a prompt.
