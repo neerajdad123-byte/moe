@@ -23,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <list>
+#include <map>
 #include <memory>
 #include <random>
 #include <mutex>
@@ -115,6 +116,10 @@ struct LayerW {
     Mat hc_a_di, hc_a_up, hc_f_di, hc_f_up, pl_key, pl_value;
     half *hc_a_norm = nullptr, *hc_f_norm = nullptr;
     half *pl_nk = nullptr, *pl_nq = nullptr, *pl_nc = nullptr, *pl_conv = nullptr;
+    // Qwen4 QSA indexer (attention layers): index_k_proj [IDX_D, D] and index_k_norm (F16), the raw-key ring and the
+    // pooled keys (kernels.cuh idx_pool_k)
+    half *ik_w = nullptr, *ik_n = nullptr, *ik_ring = nullptr, *ik_pool = nullptr;
+    half *iq_w = nullptr, *iq_n = nullptr;  // index_q_proj [IDX_H * IDX_D, D], index_q_norm (the selection)
 };
 
 struct Engine {
@@ -130,6 +135,14 @@ struct Engine {
     float *Hc = nullptr, *HNc = nullptr, *hmixc = nullptr, *hinjc_a = nullptr, *hinjc_f = nullptr, *hdnc = nullptr, *hupc = nullptr, *hdi_c = nullptr;
     float *Hm = nullptr, *Hcur = nullptr;  // MTP layer input / the active T-row stream buffer
     Mat mix_down, mix_up;
+    float* idx_kr = nullptr;  // QSA: raw indexer keys of the rows in flight [IDX_TMAX][IDX_D]
+    // QSA (Qwen4 sparse attention) is on when --ctx exceeds IDX_TOP * IDX_POOL cells (below that every cell is selected,
+    // so the indexer is skipped entirely) and MTP is off (the MTP round's selection is not implemented yet)
+    bool qsa = false;
+    bool mtp_asked = false, ctx_asked = false;  // --mtp / MOEX_MTP, --ctx given (main): who wins past 2048 cells
+    int qsa_hpos = -1;  // the prefill chunk's first position (host), -1 = unknown: decides dense FA vs selected cells
+    float *idx_qr = nullptr, *idx_q = nullptr, *idx_sc = nullptr, *qsa_part = nullptr;
+    int *idx_sel = nullptr, *idx_seln = nullptr;
     half* mix_norm = nullptr;
     float *ple_emb = nullptr, *ple_emb_c = nullptr, *ple_keyv = nullptr, *ple_valv = nullptr, *ple_gatev = nullptr,
           *ple_gn = nullptr, *ple_convv = nullptr, *ple_state = nullptr, *ple_state_c = nullptr;
@@ -900,10 +913,6 @@ struct Engine {
         size_t vf[5], vtot; CK(cudaMemGetInfo(&vf[0], &vtot));  // VRAM audit: free before load, after weights, after the
                                                                 // F16 staging is freed, after the scratch, after the cache
         q4 = C.has("model.layers.1.ple.key_proj.weight");
-        if (q4 && ctx > 2048) {
-            fprintf(stderr, "[qwen4] QSA is not implemented; clamping ctx %d -> 2048\n", ctx);
-            ctx = 2048;
-        }
         embed = (const half*)C.map("model.embed_tokens.weight");
         if (!f16) CK(cudaMalloc(&qtmp, (size_t)V * D * 2));  // largest matrix
         lm_head = wmat({{"lm_head.weight", V}}, D, "lm_head");
@@ -928,6 +937,21 @@ struct Engine {
         // low-RAM machines the draft token's extra experts become extra SSD reads (and the own RAM cache needs it off)
         has_mtp = C.has("mtp.fc.weight") && (want_mtp || getenv("MOEX_MTP"));
         if (want_mtp && !has_mtp) fprintf(stderr, "[mtp] --mtp needs the MTP head (mtp.safetensors): run `moex download` once more\n");
+        if (q4 && ctx > IDX_TOP * IDX_POOL) {  // Qwen4 past 2048 cells: QSA (sparse attention over selected blocks)
+            if (!C.has("model.layers.3.self_attn.indexer.q_proj.weight")) {
+                fprintf(stderr, "[qwen4] no QSA indexer in this container; clamping ctx %d -> %d\n", ctx, IDX_TOP * IDX_POOL);
+                ctx = IDX_TOP * IDX_POOL;
+            } else if (has_mtp && (mtp_asked || !ctx_asked)) {  // MTP asked for, or the default context: keep MTP
+                fprintf(stderr, "[qwen4] QSA with MTP is not implemented yet; clamping ctx %d -> %d (--no-mtp for a longer context)\n", ctx, IDX_TOP * IDX_POOL);
+                ctx = IDX_TOP * IDX_POOL;
+            } else {
+                if (has_mtp) {  // a --ctx past 2048 without --mtp: the context wins, MTP (on by default here) goes off
+                    fprintf(stderr, "[qwen4] --ctx %d: MTP off for QSA (sparse attention past %d cells); --mtp keeps MTP and clamps to %d\n", ctx, IDX_TOP * IDX_POOL, IDX_TOP * IDX_POOL);
+                    has_mtp = false;
+                }
+                qsa = true;
+            }
+        }
         L.resize(NL + has_mtp);
         for (int i = 0; i < NL + has_mtp; i++) {
             std::string p = i < NL ? "model.layers." + std::to_string(i) + "." : "mtp.layers.0.", m = p + "mlp.";
@@ -957,6 +981,22 @@ struct Engine {
                 w.qn = wup(a + "q_norm.weight", AHD);
                 w.kn = wup(a + "k_norm.weight", AHD);
                 w.kv = kv_alloc(AKV, ctx, kv_turbo);
+                if (qsa && C.has(a + "indexer.k_proj.weight")) {  // QSA indexer: keys and queries
+                    w.ik_w = wup(a + "indexer.k_proj.weight", (int64_t)IDX_D * D);
+                    w.ik_n = wup(a + "indexer.k_norm.weight", IDX_D);
+                    w.iq_w = wup(a + "indexer.q_proj.weight", (int64_t)IDX_H * IDX_D * D);
+                    w.iq_n = wup(a + "indexer.q_norm.weight", IDX_D);
+                    CK(cudaMalloc(&w.ik_ring, (size_t)IDX_RING * IDX_D * 2)); CK(cudaMemset(w.ik_ring, 0, (size_t)IDX_RING * IDX_D * 2));
+                    const size_t nb = (size_t)(ctx + IDX_POOL) / IDX_POOL + 1;  // the MTP layer runs one position ahead
+                    CK(cudaMalloc(&w.ik_pool, nb * IDX_D * 2)); CK(cudaMemset(w.ik_pool, 0, nb * IDX_D * 2));
+                    if (!idx_kr) {
+                        idx_kr = falloc((size_t)IDX_TMAX * IDX_D);
+                        idx_qr = falloc((size_t)IDX_TMAX * IDX_H * IDX_D); idx_q = falloc((size_t)IDX_TMAX * IDX_H * IDX_D);
+                        idx_sc = falloc((size_t)IDX_SROWS * (nb + 1));  // nb >= the blocks of any position
+                        CK(cudaMalloc(&idx_sel, (size_t)IDX_TMAX * IDX_SELMAX * 4)); CK(cudaMalloc(&idx_seln, IDX_TMAX * 4));
+                        qsa_part = falloc((size_t)IDX_TMAX * AH * (AHD + 2));  // a prefill chunk's rows, one split each
+                    }
+                }
             } else {
                 std::string a = p + "linear_attn.";
                 w.dn_in = wmat({{a + "in_proj_qkv.weight", DC}, {a + "in_proj_z.weight", DVH * DNV},
@@ -1153,7 +1193,7 @@ struct Engine {
     // restores the latest checkpoint inside the unchanged prefix and reads only the rest.
     // MOEX_CKPT=N checkpoints kept (default 4, 0 = off); MOEX_CKPT_EVERY=N: one at the first chunk end past every
     // multiple of N prompt positions (default 8192), plus one before every prompt's last token (Session::generate).
-    struct Ckpt { int pos; std::vector<float> st; std::vector<float> ple; std::vector<int> hist; };
+    struct Ckpt { int pos; std::vector<float> st; std::vector<float> ple; std::vector<int> hist; std::vector<half> idx; };
     std::vector<Ckpt> ckpts;   // sorted by pos; each holds the state after positions [0, pos)
     std::vector<float> ckpt_spare;  // an evicted checkpoint's buffer, reused by the next save
     const int ckpt_max = getenv("MOEX_CKPT") ? std::max(0, atoi(getenv("MOEX_CKPT"))) : 4;
@@ -1174,6 +1214,20 @@ struct Engine {
             c.ple.resize((size_t)HCG * D * 9);
             CK(cudaMemcpyAsync(c.ple.data(), ple_state, c.ple.size() * 4, cudaMemcpyDeviceToHost, cs));
             c.hist = ple_hist;
+        }
+        // QSA: the raw indexer keys of the last IDX_POOL positions up to pos: the main layers' partial block
+        // [pos & ~3, pos) and the MTP layer's, which runs one position ahead (pos included). Later positions of an
+        // abandoned history may wrap the ring over them. Pooled keys of complete blocks need no copy (like K/V rows).
+        c.idx.clear();
+        {
+            size_t nl = 0, o = 0;
+            for (auto& w : L) nl += w.ik_ring != nullptr;
+            c.idx.resize(nl * IDX_POOL * IDX_D);  // sized once: the copies below are asynchronous
+            for (auto& w : L) if (w.ik_ring)
+                for (int r = 0; r < IDX_POOL; r++, o += IDX_D) {
+                    const int q = pos - (IDX_POOL - 1) + r;
+                    if (q >= 0) CK(cudaMemcpyAsync(c.idx.data() + o, w.ik_ring + (size_t)(q & (IDX_RING - 1)) * IDX_D, IDX_D * 2, cudaMemcpyDeviceToHost, cs));
+                }
         }
         CK(cudaStreamSynchronize(cs));
         auto it = std::lower_bound(ckpts.begin(), ckpts.end(), pos, [](const Ckpt& a, int p) { return a.pos < p; });
@@ -1203,6 +1257,19 @@ struct Engine {
         if (q4 && c.ple.size() == (size_t)HCG * D * 9) {
             CK(cudaMemcpyAsync(ple_state, c.ple.data(), c.ple.size() * 4, cudaMemcpyHostToDevice, cs));
             ple_hist = c.hist;
+        }
+        {
+            size_t nl = 0, o = 0;
+            for (auto& w : L) nl += w.ik_ring != nullptr;
+            if (c.idx.size() != nl * IDX_POOL * IDX_D) {  // a partial copy would leave stale raw keys: refuse it
+                fprintf(stderr, "[ckpt] checkpoint at %d holds %zu QSA indexer values, expected %zu\n", c.pos, c.idx.size(), nl * IDX_POOL * IDX_D);
+                exit(1);
+            }
+            for (auto& w : L) if (w.ik_ring)
+                for (int r = 0; r < IDX_POOL; r++, o += IDX_D) {
+                    const int q = c.pos - (IDX_POOL - 1) + r;
+                    if (q >= 0) CK(cudaMemcpyAsync(w.ik_ring + (size_t)(q & (IDX_RING - 1)) * IDX_D, c.idx.data() + o, IDX_D * 2, cudaMemcpyHostToDevice, cs));
+                }
         }
         recent.clear(); ngram.reset();
         for (int i = ngram.nmin ? 0 : std::max(0, c.pos - (int)TokList::N); i < c.pos; i++) note(toks[i]);
@@ -1320,6 +1387,93 @@ struct Engine {
         ple_add_k<<<dim3((HCG * D + 255) / 256, T), 256, 0, cs>>>(Hcur, ple_keyc, ple_convc, HCG, D, T);
     }
 
+    // MOEX_QSA_DUMP=file (debug): after each prompt, the pooled indexer keys of the complete blocks before position npos,
+    // to compare with llama.cpp's indexer_k: "QSAK", int32 layers, blocks, dim, the layers' indices, then fp16
+    // [layers][blocks][dim]. Every indexer layer, the MTP layer (NL) last when loaded (it runs one position ahead).
+    void qsa_dump(int npos) {
+        const char* f = getenv("MOEX_QSA_DUMP");
+        if (!f) return;
+        std::vector<int> ls;
+        for (int l = 0; l < (int)L.size(); l++) if (L[l].ik_pool) ls.push_back(l);
+        const int nb = npos / IDX_POOL;
+        std::vector<half> h((size_t)ls.size() * nb * IDX_D);
+        CK(cudaStreamSynchronize(cs));
+        for (size_t i = 0; i < ls.size(); i++)
+            CK(cudaMemcpy(h.data() + i * nb * IDX_D, L[ls[i]].ik_pool, (size_t)nb * IDX_D * 2, cudaMemcpyDeviceToHost));
+        FILE* fo = fopen(f, "wb");
+        if (!fo) { fprintf(stderr, "[qsa] cannot write %s\n", f); return; }
+        const int hd[3] = {(int)ls.size(), nb, IDX_D};
+        const bool ok = fwrite("QSAK", 1, 4, fo) == 4 && fwrite(hd, 4, 3, fo) == 3 && fwrite(ls.data(), 4, ls.size(), fo) == ls.size() &&
+                        fwrite(h.data(), 2, h.size(), fo) == h.size();
+        if (fclose(fo) != 0 || !ok) { fprintf(stderr, "[qsa] writing %s failed: the dump is incomplete\n", f); remove(f); return; }
+        fprintf(stderr, "[qsa] %zu layers x %d blocks of pooled indexer keys -> %s\n", ls.size(), nb, f);
+    }
+
+    // MOEX_QSA_DENSE=1 (debug): every row attends to every cell, through the same kernels (QSA's effect vs quantization)
+    const bool qsa_dense = getenv("MOEX_QSA_DENSE") != nullptr;
+    // MOEX_QSA_SELDUMP=file MOEX_QSA_SELPOS=p1,p2,.. (debug): the blocks each layer selects for prompt rows at those
+    // positions, written after the prompt as "QSAS", int32 layers, rows, IDX_TOP, positions, layers, then int32
+    // [layers][rows][IDX_TOP] (block indices, ascending; -1 pads a row that selected everything)
+    std::map<std::pair<int, int>, std::vector<int>> seldump;
+    void idx_seldump(int l, int T) {
+        const char* f = getenv("MOEX_QSA_SELDUMP"), *ps = getenv("MOEX_QSA_SELPOS");
+        if (!f || !ps || qsa_hpos < 0) return;
+        for (const char* c = ps; *c; ) {
+            const int p = atoi(c);
+            if (p >= qsa_hpos && p < qsa_hpos + T) {
+                const int r = p - qsa_hpos;
+                int n; std::vector<int> cells(IDX_SELMAX);
+                CK(cudaStreamSynchronize(cs));
+                CK(cudaMemcpy(&n, idx_seln + r, 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(cells.data(), idx_sel + (size_t)r * IDX_SELMAX, IDX_SELMAX * 4, cudaMemcpyDeviceToHost));
+                std::vector<int> b(IDX_TOP, -1);
+                for (int i = 0; n >= 0 && i < IDX_TOP && i * IDX_POOL < n - (n % IDX_POOL); i++) b[i] = cells[(size_t)i * IDX_POOL] / IDX_POOL;
+                seldump[{l, p}] = b;
+            }
+            while (*c && *c != ',') c++;
+            if (*c) c++;
+        }
+    }
+    void idx_seldump_write() {
+        const char* f = getenv("MOEX_QSA_SELDUMP");
+        if (!f || seldump.empty()) return;
+        std::vector<int> ls, rs;
+        for (auto& [k, v] : seldump) { if (std::find(ls.begin(), ls.end(), k.first) == ls.end()) ls.push_back(k.first);
+                                       if (std::find(rs.begin(), rs.end(), k.second) == rs.end()) rs.push_back(k.second); }
+        std::sort(ls.begin(), ls.end()); std::sort(rs.begin(), rs.end());
+        FILE* fo = fopen(f, "wb");
+        if (!fo) { fprintf(stderr, "[qsa] cannot write %s\n", f); return; }
+        const int hd[3] = {(int)ls.size(), (int)rs.size(), IDX_TOP};
+        bool ok = fwrite("QSAS", 1, 4, fo) == 4 && fwrite(hd, 4, 3, fo) == 3 && fwrite(rs.data(), 4, rs.size(), fo) == rs.size() &&
+                  fwrite(ls.data(), 4, ls.size(), fo) == ls.size();
+        for (int l : ls) for (int r : rs) { auto it = seldump.find({l, r}); std::vector<int> v = it != seldump.end() ? it->second : std::vector<int>(IDX_TOP, -1);
+                                            ok = ok && fwrite(v.data(), 4, v.size(), fo) == v.size(); }
+        if (fclose(fo) != 0 || !ok) { fprintf(stderr, "[qsa] writing %s failed\n", f); remove(f); return; }
+        fprintf(stderr, "[qsa] %zu layers x %zu rows of selected blocks -> %s\n", ls.size(), rs.size(), f);
+    }
+    // QSA selection of T rows of block input x (after idx_rows: the blocks a row closes are visible to it): the indexer
+    // queries, the block scores (IDX_SROWS rows at a time) and each row's cells -> idx_sel / idx_seln.
+    void idx_select(const LayerW& w, const float* x, int T) {
+        if (qsa_dense) { CK(cudaMemsetAsync(idx_seln, 0xff, (size_t)T * 4, cs)); return; }  // -1: all cells
+        gemv_f16(w.iq_w, x, idx_qr, D, IDX_H * IDX_D, cs, T);
+        idx_q_k<<<dim3(IDX_H, T), IDX_D, 0, cs>>>(idx_qr, w.iq_n, idx_q, pos_d, ROT, THETA, EPS);
+        const int nb = (ctx + IDX_POOL) / IDX_POOL + 1;
+        for (int r0 = 0; r0 < T; r0 += IDX_SROWS) {
+            const int R = std::min(IDX_SROWS, T - r0);
+            idx_score_k<<<dim3((nb + 127) / 128, R), 128, 0, cs>>>(idx_q, w.ik_pool, idx_sc, pos_d, r0, nb);
+            idx_select_k<<<R, 1024, 0, cs>>>(idx_sc, idx_sel, idx_seln, pos_d, r0, nb);
+        }
+    }
+
+    // QSA indexer keys of T rows of block input x at positions *pos_d.. (raw keys to the ring, pooled keys of the
+    // blocks they close). A block is pooled when its last member is processed and always overwritten: rows an MTP
+    // round rejects are processed again before their block can close, so a rejected token never stays pooled.
+    void idx_rows(const LayerW& w, const float* x, int T) {
+        if (T > IDX_TMAX) { fprintf(stderr, "idx_rows: %d rows > %d\n", T, IDX_TMAX); exit(1); }
+        gemv_f16(w.ik_w, x, idx_kr, D, IDX_D, cs, T);
+        idx_keys(idx_kr, w.ik_n, w.ik_ring, w.ik_pool, pos_d, T, ROT, THETA, EPS, cs);
+    }
+
     // resident experts and the shared expert. Host-independent, so it is captured once as a CUDA graph:
     // ~18 launches at ~7 us each on WDDM become one graph launch.
     void enqueue_layer(int l, bool full = false) {
@@ -1328,8 +1482,10 @@ struct Engine {
             if (l == 1 && !getenv("MOEX_Q4_NOPLE")) ple_add_decode(w);
             hc_pre(w.hc_a_di, w.hc_a_up, w.hc_a_norm, H, HN, hdi, hup, hmix, 1);
             if (is_attn(l)) {
+                if (w.ik_w) { idx_rows(w, hmix, 1); idx_select(w, hmix, 1); }
                 gemv(w.attn_qkv, hmix, q, D, AH * 2 * AHD + 2 * AKV * AHD, cs);
-                attn_decode(q, k, v, w.qn, w.kn, qo, w.kv, ag, AH, AKV, pos_d, ctx, ROT, THETA, EPS, 1, 0, cs, apart, ASPLIT);
+                if (w.ik_w) attn_sel(q, k, v, w.qn, w.kn, qo, w.kv, ag, AH, AKV, pos_d, ctx, ROT, THETA, EPS, 1, 0, cs, apart, ASPLIT, idx_sel, idx_seln);
+                else attn_decode(q, k, v, w.qn, w.kn, qo, w.kv, ag, AH, AKV, pos_d, ctx, ROT, THETA, EPS, 1, 0, cs, apart, ASPLIT);
                 gemv(w.o, ag, tmp, AH * AHD, D, cs);
             } else {
                 gemv(w.dn_in, hmix, big, D, DC + DVH * DNV + 2 * DVH, cs);
@@ -1640,7 +1796,9 @@ struct Engine {
                     for (int t = 0; t < T; t++) ple_prepare(ids[c0 + t], t);  // layer 1 consumes these rows
                 seed_hc(Hc, rows_d, T, HCG, D, cs);
                 set_int_k<<<1, 1, 0, cs>>>(pos_d, pos0 + c0);
+                qsa_hpos = pos0 + c0;
                 for (int l = 0; l < NL; l++) chunk_layer(l, T, pt, false);
+                qsa_hpos = -1;
                 if (df_on) {
                     df2->context(df_taps, T, pos0 + c0);  // the drafter's K/V ring for this chunk's rows
                     if (getenv("DF2_DUMP") && c0 == 0) {
@@ -1686,6 +1844,8 @@ struct Engine {
                 }
             }
             if (!quiet) fprintf(stderr, "[prefill] %d tok in %.2f s = %.1f tok/s (Qwen4 chunk %d)\n", n, now() - pt0, n / (now() - pt0), QCH);
+            qsa_dump(pos0 + n);
+            idx_seldump_write();
             return follow >= 0 ? follow : next;
         }
         const int LQ = AH * 2 * AHD + 2 * AKV * AHD, LB = DC + DVH * DNV + 2 * DVH;
@@ -1764,9 +1924,17 @@ struct Engine {
         if (l == 1) ple_add_rows(w, T, verify);
         hc_pre_rows(w.hc_a_di, w.hc_a_up, w.hc_a_norm, Hcur, hmixc, hinjc_a, T);
         if (is_attn(l)) {
+            // QSA: a chunk that ends within the budget attends densely (FlashAttention, as without QSA); past it, every row
+            // attends to its selected cells
+            const bool sparse = w.ik_w && (qsa_hpos < 0 || qsa_hpos + T > IDX_TOP * IDX_POOL);
+            if (w.ik_w) { idx_rows(w, hmixc, T); if (sparse) { idx_select(w, hmixc, T); idx_seldump(l, T); } }
             gemm(w.attn_qkv, hmixc, qkvc, T, D, LQ, cs);
-            attn_decode(qkvc, qkvc + AH * 2 * AHD, qkvc + AH * 2 * AHD + AKV * AHD, w.qn, w.kn, qoc, w.kv, agc,
-                        AH, AKV, pos_d, ctx, ROT, THETA, EPS, T, LQ, cs, verify ? apart : nullptr, verify ? ASPLIT : 1);
+            if (sparse)
+                attn_sel(qkvc, qkvc + AH * 2 * AHD, qkvc + AH * 2 * AHD + AKV * AHD, w.qn, w.kn, qoc, w.kv, agc,
+                         AH, AKV, pos_d, ctx, ROT, THETA, EPS, T, LQ, cs, qsa_part, 1, idx_sel, idx_seln);
+            else
+                attn_decode(qkvc, qkvc + AH * 2 * AHD, qkvc + AH * 2 * AHD + AKV * AHD, w.qn, w.kn, qoc, w.kv, agc,
+                            AH, AKV, pos_d, ctx, ROT, THETA, EPS, T, LQ, cs, verify ? apart : nullptr, verify ? ASPLIT : 1);
             gemm(w.o, agc, tmpc, T, AH * AHD, D, cs);
         } else {
             gemm(w.dn_in, hmixc, bigc, T, D, LB, cs);
@@ -3012,6 +3180,8 @@ int main(int argc, char** argv) {
     eng.f16 = f16; eng.q4groups = q4groups; eng.samp = samp;
     if (!q6groups.empty()) eng.q6groups = q6groups;
     eng.want_mtp = mtp == 1 || (mtp < 0 && interactive && mtp_head && !low_ram_machine());
+    eng.mtp_asked = mtp == 1 || getenv("MOEX_MTP");
+    eng.ctx_asked = ctx_set;
     eng.warm = warm || interactive;
     eng.quiet = interactive;
     eng.pin_async = interactive && !warm;  // --load waits for every expert to be in RAM before the prompt
